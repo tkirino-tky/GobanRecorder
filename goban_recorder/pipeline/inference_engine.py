@@ -43,19 +43,19 @@ class InferenceEngine:
             return False
 
     def create_arithmetic_grid(self, width: float, height: float) -> list[list[tuple[int, int]]]:
-        """1000x1000の盤面サイズに対応する19x19の交点グリッド座標を生成"""
-        step_x = width / 19.0
-        step_y = height / 19.0
+        """1000x1000の盤面サイズ（18区画＋上下左右各0.75区画余白＝19.5）に対応する19x19の交点グリッド座標を生成"""
+        step_x = width / 19.5
+        step_y = height / 19.5
         center_index = 9.0
-        base_center_x = (center_index + 0.5) * step_x
-        base_center_y = (center_index + 0.5) * step_y
+        base_center_x = width / 2.0
+        base_center_y = height / 2.0
 
         geometry_grid = []
         for r in range(19):
             row_pts = []
             for c in range(19):
-                x = int(base_center_x + (c - center_index) * step_x)
-                y = int(base_center_y + (r - center_index) * step_y)
+                x = int(round(base_center_x + (c - center_index) * step_x))
+                y = int(round(base_center_y + (r - center_index) * step_y))
                 row_pts.append((x, y))
             geometry_grid.append(row_pts)
         return geometry_grid

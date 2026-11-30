@@ -2,6 +2,7 @@
 ファイル名: goban_recorder/ui/main_window.py
 説明: メインウィンドウ（上部メニューバー・連番途中SGF保存・終局時SGF出力・
       中途再開対応・不正判定時の直前フレーム＋1000x1000＋361交点パッチ一覧保存（D:\_Down）・
+      合格画像（CNNへ渡るフレーム）のセッション別保存（D:\_Down\GobanRecorder_Accepted）・
       プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移版）
 """
 
@@ -36,6 +37,7 @@ from goban_recorder.ui.board_widget import BoardWidget
 from goban_recorder.ui.game_model import GameTree, GameSettings, StartMode
 from goban_recorder.network.receiver_server import ReceiverServerManager
 from goban_recorder.models.game_state import GameState, BoardCoordinateStyle
+from goban_recorder.config import DebugConfig
 
 
 class MainWindow(QMainWindow):
@@ -57,11 +59,19 @@ class MainWindow(QMainWindow):
         # 不正判定時の診断画像保存用（直前フレーム・現在フレーム・推論行列・クールダウン管理）
         self._prev_png_bytes = None
         self._latest_png_bytes = None
+        self._latest_png_seq: int = 0
+        self._latest_png_recv_time: float = 0.0
+        self._last_processed_png_seq: int = 0
         self._latest_jpeg_bytes = None
         self._latest_detected_matrix = None
         self._last_invalid_save_time = 0.0
         self._last_invalid_sig = None
         self._invalid_signal_connected = False
+
+        # 合格画像（GobanViewerから届きCNNへ渡るフレーム）保存用
+        self._accepted_base_dir = Path(r"D:\_Down\GobanRecorder_Accepted")
+        self._accepted_session_dir: Path | None = None
+        self._accepted_saved_count: int = 0
 
         # 🛡 堅牢なゲームループ制御用の変数
         self.is_processing = False         # 排他制御（再入防止フラグ）
@@ -87,6 +97,50 @@ class MainWindow(QMainWindow):
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(1000)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    def _start_accepted_session_dir(self):
+        """対局スタート時に合格画像保存用のセッションサブフォルダを作成する。"""
+        try:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            session_dir = self._accepted_base_dir / f"session_{stamp}"
+            session_dir.mkdir(parents=True, exist_ok=True)
+            self._accepted_session_dir = session_dir
+            self._accepted_saved_count = 0
+            print(f"[Debug AcceptedSave] 📁 合格画像保存先: {session_dir}")
+        except Exception as e:
+            print(f"[Debug AcceptedSave] ⚠️ フォルダ作成エラー: {e}")
+
+    def _save_accepted_board_image(
+        self,
+        board_bgr: np.ndarray,
+        png_bytes: bytes | None = None,
+        jpeg_bytes: bytes | None = None,
+        seq: int = 0,
+    ):
+        """干渉除外を通過して CNN へ渡る合格画像と、同時に届いた JPG 画像を保存する。"""
+        if board_bgr is None or board_bgr.size == 0:
+            return
+        try:
+            if self._accepted_session_dir is None:
+                self._start_accepted_session_dir()
+            if self._accepted_session_dir is None:
+                return
+
+            self._accepted_saved_count += 1
+            idx = self._accepted_saved_count
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            out_png_path = self._accepted_session_dir / f"{idx:04d}_{ts}_seq{seq}_accepted.png"
+
+            if png_bytes:
+                out_png_path.write_bytes(png_bytes)
+            else:
+                cv2.imwrite(str(out_png_path), board_bgr)
+
+            if jpeg_bytes:
+                out_jpg_path = self._accepted_session_dir / f"{idx:04d}_{ts}_seq{seq}_preview.jpg"
+                out_jpg_path.write_bytes(jpeg_bytes)
+        except Exception as e:
+            print(f"[Debug AcceptedSave] ⚠️ 合格画像保存エラー: {e}")
 
     def _ensure_invalid_signal_connected(self):
         if self._invalid_signal_connected:
@@ -204,6 +258,8 @@ class MainWindow(QMainWindow):
     @Slot(str, list, list)
     def _on_invalid_move_detected(self, reason: str, added_coords: list, removed_coords: list):
         """不正な石変化を検知した瞬間に、直前フレーム・現在フレーム・361交点パッチ一覧を D:\\_Down へ保存する。"""
+        if not getattr(DebugConfig, "SAVE_INVALID_DEBUG", False):
+            return
         now = time.monotonic()
         sig = (reason, tuple(added_coords), tuple(removed_coords))
         if sig == self._last_invalid_sig and (now - self._last_invalid_save_time) < 5.0:
@@ -329,8 +385,13 @@ class MainWindow(QMainWindow):
         self._initial_board_for_sgf = None
         self._prev_png_bytes = None
         self._latest_png_bytes = None
+        self._latest_png_seq = 0
+        self._latest_png_recv_time = 0.0
+        self._last_processed_png_seq = 0
         self._latest_detected_matrix = None
         self._last_invalid_sig = None
+        self._accepted_session_dir = None
+        self._accepted_saved_count = 0
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -751,8 +812,12 @@ class MainWindow(QMainWindow):
             self._first_move_decided = False
             self._prev_png_bytes = None
             self._latest_png_bytes = None
+            self._latest_png_seq = 0
+            self._latest_png_recv_time = 0.0
+            self._last_processed_png_seq = 0
             self._latest_detected_matrix = None
             self._last_invalid_sig = None
+            self._start_accepted_session_dir()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
             self.input_white_name.setEnabled(False)
@@ -807,6 +872,19 @@ class MainWindow(QMainWindow):
                 with urllib.request.urlopen(req, timeout=0.8) as response:
                     png_data = response.read()
                     if png_data:
+                        # レスポンスヘッダにフレームシーケンスやタイムスタンプがあれば取得し、なければ新規シーケンスを採番
+                        hdr_seq = response.headers.get("X-Frame-Seq")
+                        hdr_ts = response.headers.get("X-Frame-Timestamp-Ms")
+                        if hdr_seq and hdr_seq.isdigit():
+                            seq_val = int(hdr_seq)
+                        elif hdr_ts and hdr_ts.isdigit():
+                            seq_val = int(hdr_ts)
+                        else:
+                            seq_val = self._latest_png_seq + 1
+
+                        if png_data == self._latest_png_bytes and seq_val == self._latest_png_seq:
+                            break
+
                         jpeg_data = None
                         try:
                             preview_url = url.replace("/snapshot", "/preview")
@@ -816,6 +894,8 @@ class MainWindow(QMainWindow):
                         except Exception as e:
                             print(f"[Debug] ⚠️ プレビュー画像取得失敗: {e} (URL: {preview_url})")
 
+                        self._latest_png_seq = seq_val
+                        self._latest_png_recv_time = time.monotonic()
                         self._on_images_received(jpeg_data, png_data)
                         break
             except Exception:
@@ -856,9 +936,15 @@ class MainWindow(QMainWindow):
 
     @Slot(bytes, bytes)
     def _on_images_received(self, jpeg_data, png_data):
+        is_new_png = False
         if png_data:
-            self._prev_png_bytes = self._latest_png_bytes
-            self._latest_png_bytes = png_data
+            if png_data != self._latest_png_bytes:
+                is_new_png = True
+                self._prev_png_bytes = self._latest_png_bytes
+                self._latest_png_bytes = png_data
+                if self._latest_png_seq <= self._last_processed_png_seq:
+                    self._latest_png_seq = self._last_processed_png_seq + 1
+                self._latest_png_recv_time = time.monotonic()
         if jpeg_data:
             self._latest_jpeg_bytes = jpeg_data
 
@@ -885,12 +971,27 @@ class MainWindow(QMainWindow):
         if not png_data or not self._is_ready:
             return
 
+        if not is_new_png and self._latest_png_seq <= self._last_processed_png_seq:
+            return
+
+        current_seq = max(self._latest_png_seq, self._last_processed_png_seq + 1)
+        self._last_processed_png_seq = current_seq
+
         nparr = np.frombuffer(png_data, np.uint8)
         rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
         if rectified_board is None:
             print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
             return
+
+        # 新規フレームかつ干渉除外を通過した合格画像を保存
+        # 新規フレームかつ干渉除外を通過した合格画像と同時受信JPGを保存
+        self._save_accepted_board_image(
+            rectified_board,
+            png_bytes=png_data,
+            jpeg_bytes=self._latest_jpeg_bytes,
+            seq=current_seq,
+        )
 
         try:
             inference_engine = self._get_inference_engine()

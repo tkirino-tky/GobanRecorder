@@ -13,4 +13,9 @@ class DebugConfig:
     # - False: 1000x1000 画像のデバッグ保存を行いません
     # - True: "debug_rectified_1000/" への保存を有効にします
     SAVE_RECTIFIED_DEBUG = False
+
+    # 🎛 不正判定時の直前フレーム・現在フレーム・361交点パッチ一覧保存を制御するフラグ
+    # - False: D:\_Down への保存を行いません
+    # - True: D:\_Down への診断画像保存を有効にします
+    SAVE_INVALID_DEBUG = False
     
