@@ -6,8 +6,6 @@
 
 from pathlib import Path
 from typing import List, Optional
-import cv2
-import numpy as np
 from PySide6.QtCore import QObject, Slot
 
 from goban_recorder.camera.camera_service import CameraService
@@ -58,11 +56,18 @@ class AppController(QObject):
         self.initial_board_snapshot: Optional[List[List[int]]] = None
         self.first_move_turn_decided = False
 
+    def _reset_resume_state(self, is_resumed: bool = False, initial_board: Optional[List[List[int]]] = None):
+        """中途再開関連の状態をまとめて初期化する。"""
+        self.is_resumed_game = is_resumed
+        self.first_move_turn_decided = not is_resumed
+        self.initial_board_snapshot = [row[:] for row in initial_board] if initial_board is not None else None
+
     def start_app(self, camera_source):
         print(f"[AppController] カメラ接続を開始: {camera_source}")
         self.last_corners = None
         self.is_recording = False
         self.latest_frame = None
+        self._reset_resume_state(is_resumed=False, initial_board=None)
         self.camera_service.set_source_and_start(camera_source)
 
     def stop_camera(self):
@@ -111,17 +116,11 @@ class AppController(QObject):
             print("[AppController] 初回スナップショット受信による自動初期設定を待機します...")
             return
 
-        self.initial_board_snapshot = [row[:] for row in board_matrix]
-
         start_mode = getattr(self.game_settings, "start_mode", StartMode.NORMAL)
-        self.is_resumed_game = (start_mode == StartMode.RESUME)
-
-        if self.is_resumed_game:
-            self.first_move_turn_decided = False
-            effective_turn = next_turn_color
-        else:
-            self.first_move_turn_decided = True
-            effective_turn = next_turn_color
+        self._reset_resume_state(
+            is_resumed=(start_mode == StartMode.RESUME),
+            initial_board=board_matrix,
+        )
 
         if isinstance(self.game_settings, GameSettings):
             self.game_tree = GameTree(self.game_settings, initial_board=board_matrix)
@@ -129,7 +128,7 @@ class AppController(QObject):
             self.game_tree = GameTree(GameSettings(), initial_board=board_matrix)
 
         self.game_loop_manager.game_tree = self.game_tree
-        self.game_loop_manager.initialize_board(board_matrix, next_turn_color=effective_turn)
+        self.game_loop_manager.initialize_board(board_matrix, next_turn_color=next_turn_color)
 
         self._update_left_board_widget(board_matrix)
 
@@ -147,7 +146,8 @@ class AppController(QObject):
         """
         if self.is_resumed_game and not self.first_move_turn_decided:
             self.first_move_turn_decided = True
-            self.game_loop_manager.next_turn_color = 3 - first_color
+            next_color = 2 if first_color == 1 else 1
+            self.game_loop_manager.set_next_turn_color(next_color, reason="中途再開 初手確定")
             turn_name = "黒番" if first_color == 1 else "白番"
             print(f"[AppController] ✔ 中途再開の最初の手番を {turn_name} として確定しました。")
 
@@ -237,9 +237,7 @@ class AppController(QObject):
         """新規対局に向けてコントローラーの状態を初期化する。"""
         self.is_recording = False
         self.last_corners = None
-        self.is_resumed_game = False
-        self.initial_board_snapshot = None
-        self.first_move_turn_decided = False
+        self._reset_resume_state(is_resumed=False, initial_board=None)
         if self.game_loop_manager:
             self.game_loop_manager.stop_loop()
             self.game_loop_manager.reset_state()
@@ -253,4 +251,3 @@ class AppController(QObject):
             self.game_loop_manager.stop_loop()
             self.game_loop_manager.reset_state()
         self.stop_camera()
-        

@@ -1,19 +1,24 @@
-"""
+r"""
 ファイル名: goban_recorder/ui/main_window.py
 説明: メインウィンドウ（上部メニューバー・連番途中SGF保存・終局時SGF出力・
-      中途再開対応・不正判定時の直前フレーム＋1000x1000＋361交点パッチ一覧保存（D:\_Down）・
-      合格画像（CNNへ渡るフレーム）のセッション別保存（D:\_Down\GobanRecorder_Accepted）・
-      プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移版）
+      中途再開対応・不正判定時の直前フレーム＋1000x1000＋361交点パッチ一覧保存（D:/_Down）・
+      合格画像（CNNへ渡るフレーム）のセッション別保存（D:/_Down\GobanRecorder_Accepted）・
+      プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移・
+      第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
+      STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆最新枠優先推論・
+      ワーカースレッドからの右下プレビュー安全更新対応版）
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import socket
+import threading
 import time
 import urllib.request
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, Slot, QTimer
+from PySide6.QtCore import Qt, Slot, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap, QAction
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -41,6 +46,11 @@ from goban_recorder.config import DebugConfig
 
 
 class MainWindow(QMainWindow):
+    # ワーカースレッドで推論完了した 19x19 行列を UI メインスレッドへ安全に届けるシグナル
+    _inference_ready = Signal(int, object, int, int)
+    # ワーカースレッドで取得した右下プレビュー画像を UI メインスレッドへ安全に届けるシグナル
+    _preview_ready = Signal(bytes)
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setWindowTitle("GobanRecorder - 碁盤対局自動記録")
@@ -55,6 +65,20 @@ class MainWindow(QMainWindow):
         self._is_resumed_mode = False
         self._first_move_decided = False
         self._initial_board_for_sgf = None
+        self._closing = False
+
+        # 対局経過時計（第一手確定で開始・全体通し計測）
+        self._game_start_monotonic: float | None = None
+        self._elapsed_seconds: int = 0
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.setInterval(1000)
+        self.elapsed_timer.timeout.connect(self._on_elapsed_timer_tick)
+
+        # 静かな中途再開切替（テスト用50手到達トリガ / 連続不正トリガ）
+        self._auto_resume_test_move_limit: int | None = 50
+        self._segment_auto_switch_done_for_move: int = -1
+        self._consecutive_invalid_count: int = 0
+        self._max_consecutive_invalid_before_resume: int = 5
 
         # 不正判定時の診断画像保存用（直前フレーム・現在フレーム・推論行列・クールダウン管理）
         self._prev_png_bytes = None
@@ -73,8 +97,16 @@ class MainWindow(QMainWindow):
         self._accepted_session_dir: Path | None = None
         self._accepted_saved_count: int = 0
 
-        # 🛡 堅牢なゲームループ制御用の変数
-        self.is_processing = False         # 排他制御（再入防止フラグ）
+        # 非同期ポーリング＆最新フレーム優先ワーカー制御
+        self._worker_lock = threading.Lock()
+        self._poll_in_flight = False
+        self._infer_in_flight = False
+        self._pending_infer_job: tuple[int, bytes, bytes | None] | None = None
+        self._poll_counter: int = 0
+        self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="GobanPollIO")
+        self._infer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GobanInfer")
+        self._inference_ready.connect(self._apply_inference_result_on_ui)
+        self._preview_ready.connect(self._update_preview_pixmap)
 
         # 🌐 GobanViewer（Android端末）のIPアドレス保持用
         self.viewer_ip = None
@@ -93,13 +125,130 @@ class MainWindow(QMainWindow):
 
         self.server_manager.start_server()
 
-        # GobanViewer（画像サーバー）から定期的に 1000x1000 画像を取得するタイマー (1秒間隔)
+        # GobanViewer から定期的に最新フレームを取りに行く非同期ポーリングタイマー (300ms間隔)
         self.snapshot_timer = QTimer(self)
-        self.snapshot_timer.setInterval(1000)
+        self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    # --------------------------------------------------------------------------
+    # 経過時計制御（第一手確定で開始・STOPで停止）
+    # --------------------------------------------------------------------------
+    def _format_elapsed_hms(self, total_seconds: int) -> str:
+        secs = max(0, int(total_seconds))
+        hours = secs // 3600
+        minutes = (secs % 3600) // 60
+        seconds = secs % 60
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def _reset_elapsed_clock(self):
+        self.elapsed_timer.stop()
+        self._game_start_monotonic = None
+        self._elapsed_seconds = 0
+        if hasattr(self, "label_elapsed_time"):
+            self.label_elapsed_time.setText("経過時間: 00:00:00")
+
+    def start_elapsed_clock_if_needed(self):
+        """第一手確定時に時計を開始する（すでに開始済みならそのまま維持）。"""
+        if self._game_start_monotonic is None:
+            self._game_start_monotonic = time.monotonic()
+            self._elapsed_seconds = 0
+            if hasattr(self, "label_elapsed_time"):
+                self.label_elapsed_time.setText("経過時間: 00:00:00")
+            if not self.elapsed_timer.isActive():
+                self.elapsed_timer.start()
+            print("[UI] ⏱ 第一手確定により対局時計を開始しました。")
+
+    def stop_elapsed_clock(self):
+        """対局時計を停止し、現時点の経過時間を確定表示する。"""
+        if self.elapsed_timer.isActive():
+            self.elapsed_timer.stop()
+        if self._game_start_monotonic is not None:
+            self._elapsed_seconds = max(0, int(time.monotonic() - self._game_start_monotonic))
+            if hasattr(self, "label_elapsed_time"):
+                self.label_elapsed_time.setText(f"経過時間: {self._format_elapsed_hms(self._elapsed_seconds)}")
+
+    @Slot()
+    def _on_elapsed_timer_tick(self):
+        if self._game_start_monotonic is None:
+            return
+        self._elapsed_seconds = max(0, int(time.monotonic() - self._game_start_monotonic))
+        if hasattr(self, "label_elapsed_time"):
+            self.label_elapsed_time.setText(f"経過時間: {self._format_elapsed_hms(self._elapsed_seconds)}")
+
+    # --------------------------------------------------------------------------
+    # 静かな中途再開切替（自動連番SGF保存 ＋ 現在盤面からの中途再開初期化）
+    # --------------------------------------------------------------------------
+    def _save_current_segment_silently(self) -> Path | None:
+        """ダイアログを出さずに、現在までの棋譜を連番SGF（seg_XX.sgf）へ保存する。"""
+        try:
+            if self.controller and hasattr(self.controller, "save_segment_sgf"):
+                saved_path = self.controller.save_segment_sgf()
+                print(f"[AutoResume] 💾 区間棋譜を自動保存しました: {saved_path}")
+                return saved_path
+
+            from goban_recorder.export.sgf_writer import SgfWriter
+            writer = SgfWriter()
+            board_data = (
+                self._initial_board_for_sgf
+                if self._initial_board_for_sgf is not None
+                else self.board_widget.board_state
+            )
+            sgf_str = writer.generate_sgf_string(
+                board_layout=board_data,
+                komi=self.komi_spinbox.value(),
+                black_player=self.input_black_name.text(),
+                white_player=self.input_white_name.text(),
+            )
+            saved_path = writer.save_next_segment_sgf(sgf_str)
+            print(f"[AutoResume] 💾 区間棋譜を自動保存しました: {saved_path}")
+            return saved_path
+        except Exception as e:
+            print(f"[AutoResume] ⚠️ 区間棋譜の自動保存に失敗しました: {e}")
+            return None
+
+    def _switch_to_silent_resumed_segment(self, base_board_matrix: list[list[int]], reason: str = ""):
+        """
+        対局者への通知やダイアログを出さず内部で静かに処理を進め、
+        現在盤面をベースにした中途再開対局（次の初手色で手番確定）へ切り替える。
+        """
+        self._save_current_segment_silently()
+
+        board_copy = [row[:] for row in base_board_matrix]
+        self._initial_board_for_sgf = [row[:] for row in board_copy]
+        self._is_initial_loaded = True
+        self._is_resumed_mode = True
+        self._first_move_decided = False
+        self._consecutive_invalid_count = 0
+        self._segment_auto_switch_done_for_move = -1
+
+        resume_settings = GameSettings(
+            start_mode=StartMode.RESUME,
+            black_player=self.input_black_name.text(),
+            white_player=self.input_white_name.text(),
+            komi=self.komi_spinbox.value(),
+        )
+
+        if self.controller:
+            self.controller.confirm_setup_and_start_recording(
+                game_settings=resume_settings,
+                initial_board=board_copy,
+                next_turn_color=1,
+            )
+            self._ensure_invalid_signal_connected()
+        else:
+            self.game_tree = GameTree(resume_settings, initial_board=board_copy)
+            self.game_state.board = np.array(board_copy, dtype=int)
+            self.board_widget.board_state = board_copy
+            self.board_widget.update()
+
+        print(f"[AutoResume] 🔄 内部で静かに中途再開対局へ切り替えました（理由: {reason}）。次手番は初手で決定します。")
 
     def _start_accepted_session_dir(self):
         """対局スタート時に合格画像保存用のセッションサブフォルダを作成する。"""
+        if not getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
+            self._accepted_session_dir = None
+            self._accepted_saved_count = 0
+            return
         try:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             session_dir = self._accepted_base_dir / f"session_{stamp}"
@@ -118,6 +267,8 @@ class MainWindow(QMainWindow):
         seq: int = 0,
     ):
         """干渉除外を通過して CNN へ渡る合格画像と、同時に届いた JPG 画像を保存する。"""
+        if not getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
+            return
         if board_bgr is None or board_bgr.size == 0:
             return
         try:
@@ -220,7 +371,6 @@ class MainWindow(QMainWindow):
                 if detected_matrix is not None and r < len(detected_matrix) and c < len(detected_matrix[r]):
                     pred_val = int(detected_matrix[r][c])
 
-                # 枠色: 空=灰, 黒=水色, 白=黄緑, 問題座標=赤太枠
                 if (r, c) in highlight_coords:
                     border_color = (0, 0, 255)
                     thickness = 3
@@ -257,46 +407,55 @@ class MainWindow(QMainWindow):
 
     @Slot(str, list, list)
     def _on_invalid_move_detected(self, reason: str, added_coords: list, removed_coords: list):
-        """不正な石変化を検知した瞬間に、直前フレーム・現在フレーム・361交点パッチ一覧を D:\\_Down へ保存する。"""
-        if not getattr(DebugConfig, "SAVE_INVALID_DEBUG", False):
-            return
-        now = time.monotonic()
-        sig = (reason, tuple(added_coords), tuple(removed_coords))
-        if sig == self._last_invalid_sig and (now - self._last_invalid_save_time) < 5.0:
-            return
+        """不正な石変化を検知した瞬間に診断画像を保存し、継続不能時は静かに中途再開へ切り替える。"""
+        self._consecutive_invalid_count += 1
 
-        self._last_invalid_sig = sig
-        self._last_invalid_save_time = now
+        if getattr(DebugConfig, "SAVE_INVALID_DEBUG", False):
+            now = time.monotonic()
+            sig = (reason, tuple(added_coords), tuple(removed_coords))
+            if not (sig == self._last_invalid_sig and (now - self._last_invalid_save_time) < 5.0):
+                self._last_invalid_sig = sig
+                self._last_invalid_save_time = now
 
-        if not self._latest_png_bytes:
-            print("[Debug InvalidSave] ⚠️ 保存対象の PNG 画像がありません。")
-            return
+                if not self._latest_png_bytes:
+                    print("[Debug InvalidSave] ⚠️ 保存対象の PNG 画像がありません。")
+                else:
+                    out_dir = Path("D:/_Down")
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
 
-        out_dir = Path("D:/_Down")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                    if self._prev_png_bytes:
+                        prev_path = out_dir / f"prev_before_invalid_{ts}.png"
+                        prev_path.write_bytes(self._prev_png_bytes)
 
-        if self._prev_png_bytes:
-            prev_path = out_dir / f"prev_before_invalid_{ts}.png"
-            prev_path.write_bytes(self._prev_png_bytes)
+                    png_path = out_dir / f"invalid_{ts}.png"
+                    png_path.write_bytes(self._latest_png_bytes)
+                    print(
+                        f"[Debug InvalidSave] 💾 不正判定画像を保存しました: {png_path} "
+                        f"(理由: {reason}, 追加={added_coords}, 減少={removed_coords})"
+                    )
 
-        png_path = out_dir / f"invalid_{ts}.png"
-        png_path.write_bytes(self._latest_png_bytes)
-        print(
-            f"[Debug InvalidSave] 💾 不正判定画像を保存しました: {png_path} "
-            f"(理由: {reason}, 追加={added_coords}, 減少={removed_coords})"
-        )
+                    nparr = np.frombuffer(self._latest_png_bytes, np.uint8)
+                    board_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    if board_bgr is not None:
+                        highlight = set(tuple(pt) for pt in added_coords) | set(tuple(pt) for pt in removed_coords)
+                        self._save_361_patches_sheet(
+                            board_bgr=board_bgr,
+                            detected_matrix=self._latest_detected_matrix,
+                            highlight_coords=highlight,
+                            out_dir=out_dir,
+                            ts=ts,
+                        )
 
-        nparr = np.frombuffer(self._latest_png_bytes, np.uint8)
-        board_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if board_bgr is not None:
-            highlight = set(tuple(pt) for pt in added_coords) | set(tuple(pt) for pt in removed_coords)
-            self._save_361_patches_sheet(
-                board_bgr=board_bgr,
-                detected_matrix=self._latest_detected_matrix,
-                highlight_coords=highlight,
-                out_dir=out_dir,
-                ts=ts,
+        if (
+            self._is_ready
+            and self._is_initial_loaded
+            and self._consecutive_invalid_count >= self._max_consecutive_invalid_before_resume
+            and self._latest_detected_matrix is not None
+        ):
+            self._switch_to_silent_resumed_segment(
+                self._latest_detected_matrix,
+                reason=f"連続不正石変化({self._consecutive_invalid_count}回): {reason}",
             )
 
     def _init_menu_bar(self):
@@ -325,7 +484,6 @@ class MainWindow(QMainWindow):
             }
         """)
 
-        # 1. ファイルメニュー
         file_menu = menu_bar.addMenu("ファイル(&F)")
 
         act_new_game = QAction("新規対局 / リセット(&N)", self)
@@ -348,7 +506,6 @@ class MainWindow(QMainWindow):
         act_exit.triggered.connect(self.close)
         file_menu.addAction(act_exit)
 
-        # 2. 表示メニュー
         view_menu = menu_bar.addMenu("表示(&V)")
 
         act_toggle_view = QAction("カメラ映像 / 碁盤表示切替(&T)", self)
@@ -369,7 +526,6 @@ class MainWindow(QMainWindow):
         act_coord_kgs.triggered.connect(lambda: self._set_coordinate_style(BoardCoordinateStyle.KGS))
         view_menu.addAction(act_coord_kgs)
 
-        # 3. Aboutメニュー
         about_menu = menu_bar.addMenu("About(&A)")
 
         act_about = QAction("GobanRecorder について(&A)", self)
@@ -378,11 +534,14 @@ class MainWindow(QMainWindow):
 
     def _on_menu_new_game(self):
         self.snapshot_timer.stop()
+        self._reset_elapsed_clock()
         self._is_ready = False
         self._is_initial_loaded = False
         self._is_resumed_mode = False
         self._first_move_decided = False
         self._initial_board_for_sgf = None
+        self._segment_auto_switch_done_for_move = -1
+        self._consecutive_invalid_count = 0
         self._prev_png_bytes = None
         self._latest_png_bytes = None
         self._latest_png_seq = 0
@@ -392,6 +551,8 @@ class MainWindow(QMainWindow):
         self._last_invalid_sig = None
         self._accepted_session_dir = None
         self._accepted_saved_count = 0
+        with self._worker_lock:
+            self._pending_infer_job = None
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -431,7 +592,6 @@ class MainWindow(QMainWindow):
         print("[UI] ✔ 新規対局にリセットしました。")
 
     def _on_menu_save_segment_sgf(self):
-        """途中棋譜を決められたフォルダに seg_01.sgf, seg_02.sgf ... の連番で保存する。"""
         if self.controller and hasattr(self.controller, "save_segment_sgf"):
             saved_path = self.controller.save_segment_sgf()
             QMessageBox.information(self, "途中棋譜保存", f"途中棋譜を保存しました:\n{saved_path}")
@@ -453,43 +613,42 @@ class MainWindow(QMainWindow):
         saved_path = writer.save_next_segment_sgf(sgf_str)
         QMessageBox.information(self, "途中棋譜保存", f"途中棋譜を保存しました:\n{saved_path}")
 
-    def _on_menu_finish_and_save_sgf(self):
-        """
-        対局終了処理（投了・結果選択＋ユーザー指定保存先へのSGF出力）。
-        終了操作時には十分な間が空くため、pending 確認ダイアログは行わない。
-        """
+    def _run_finish_dialog_and_save(self, close_app_after_save: bool = False) -> bool:
         result_options = [
-            "投了: 黒中押勝 (B+R)",
-            "投了: 白中押勝 (W+R)",
-            "結果指定なし / 中断 (Void / Unknown)",
+            "黒投了 (B+Resign / 白中押勝)",
+            "白投了 (W+Resign / 黒中押勝)",
+            "終局 (双方合意・ダメ詰め完了)",
+            "中断 (対局中断・打ち掛け)",
         ]
         choice, ok = QInputDialog.getItem(
             self,
-            "対局終了・結果選択",
-            "終局理由 / 結果を選択してください:",
+            "対局終了・終了理由の登録",
+            "終了理由を選択してください:\n（※終局時は地合い計算を行わず棋譜を保存します）",
             result_options,
             0,
             False,
         )
         if not ok:
-            return
+            return False
 
-        if choice.startswith("投了: 黒"):
-            sgf_result = "B+R"
-        elif choice.startswith("投了: 白"):
+        if choice.startswith("黒投了"):
             sgf_result = "W+R"
+        elif choice.startswith("白投了"):
+            sgf_result = "B+R"
+        elif choice.startswith("終局"):
+            sgf_result = "Void"
         else:
             sgf_result = ""
 
         default_name = f"game_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sgf"
         file_path, _ = QFileDialog.getSaveFileName(
             self,
-            "最終SGFファイルの保存先を指定",
+            "SGFファイルの保存先を指定",
             default_name,
             "SGF Files (*.sgf);;All Files (*)",
         )
         if not file_path:
-            return
+            return False
 
         if self.controller and hasattr(self.controller, "save_final_sgf"):
             saved_path = self.controller.save_final_sgf(file_path, result=sgf_result or None)
@@ -513,7 +672,18 @@ class MainWindow(QMainWindow):
         if self._is_ready:
             self._stop_recording_session()
 
-        QMessageBox.information(self, "SGF保存完了", f"最終SGFファイルを保存しました:\n{saved_path}")
+        QMessageBox.information(
+            self,
+            "SGF保存完了",
+            f"終了理由: {choice}\nSGFファイルを保存しました:\n{saved_path}",
+        )
+
+        if close_app_after_save:
+            self.close()
+        return True
+
+    def _on_menu_finish_and_save_sgf(self):
+        self._run_finish_dialog_and_save(close_app_after_save=False)
 
     def _on_menu_toggle_view(self):
         next_idx = 1 if self.view_stack.currentIndex() == 0 else 0
@@ -587,9 +757,6 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(12, 12, 12, 12)
         root_layout.setSpacing(10)
 
-        # ----------------------------------------------------------------------
-        # 1. 上部コントロールバー（PCのIPアドレスを常時明示表示）
-        # ----------------------------------------------------------------------
         top_bar_layout = QHBoxLayout()
 
         local_ip = self._get_local_ip()
@@ -600,7 +767,6 @@ class MainWindow(QMainWindow):
 
         top_bar_layout.addStretch()
 
-        # 右上の大型立体 START ⇄ Stop ボタン
         self.btn_ready_stop = QPushButton("START")
         self.btn_ready_stop.setFixedSize(160, 45)
         self.btn_ready_stop.setStyleSheet("""
@@ -624,13 +790,9 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(top_bar_layout)
 
-        # ----------------------------------------------------------------------
-        # 2. 左右2カラム構造
-        # ----------------------------------------------------------------------
         content_layout = QHBoxLayout()
         content_layout.setSpacing(15)
 
-        # --- 左カラム ---
         left_layout = QVBoxLayout()
         left_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -654,7 +816,6 @@ class MainWindow(QMainWindow):
 
         content_layout.addLayout(left_layout, stretch=3)
 
-        # --- 右カラム ---
         right_container = QWidget()
         right_container.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         right_container.setFixedWidth(380)
@@ -662,7 +823,6 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
 
-        # 1. 対局方式（★フォントを大きめ・太字に強化）
         mode_group_box = QGroupBox("対局方式 (自動判別)")
         mode_layout = QVBoxLayout(mode_group_box)
         self.label_mode_status = QLabel("対局方式: 自動判別待機中...")
@@ -670,7 +830,6 @@ class MainWindow(QMainWindow):
         mode_layout.addWidget(self.label_mode_status)
         right_layout.addWidget(mode_group_box)
 
-        # 2. 対局設定
         settings_group_box = QGroupBox("対局設定")
         settings_form = QFormLayout(settings_group_box)
         settings_form.setContentsMargins(8, 8, 8, 8)
@@ -691,7 +850,6 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(settings_group_box)
 
-        # 3. 対局ステータス（★手数・次手番のフォントを16pxに大型化し最も目立たせる）
         status_group_box = QGroupBox("対局ステータス")
         status_layout = QVBoxLayout(status_group_box)
         status_layout.setContentsMargins(8, 8, 8, 8)
@@ -712,7 +870,6 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(status_group_box)
 
-        # 4. 現実の碁盤プレビュー
         live_layout = QVBoxLayout()
         live_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -775,6 +932,9 @@ class MainWindow(QMainWindow):
         self._is_ready = False
         self._is_initial_loaded = False
         self.snapshot_timer.stop()
+        self.stop_elapsed_clock()
+        with self._worker_lock:
+            self._pending_infer_job = None
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -806,10 +966,13 @@ class MainWindow(QMainWindow):
     def _on_ready_stop_clicked(self):
         if not self._is_ready:
             self._ensure_invalid_signal_connected()
+            self._reset_elapsed_clock()
             self._is_ready = True
             self._is_initial_loaded = False
             self._is_resumed_mode = False
             self._first_move_decided = False
+            self._segment_auto_switch_done_for_move = -1
+            self._consecutive_invalid_count = 0
             self._prev_png_bytes = None
             self._latest_png_bytes = None
             self._latest_png_seq = 0
@@ -817,6 +980,8 @@ class MainWindow(QMainWindow):
             self._last_processed_png_seq = 0
             self._latest_detected_matrix = None
             self._last_invalid_sig = None
+            with self._worker_lock:
+                self._pending_infer_job = None
             self._start_accepted_session_dir()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
@@ -850,29 +1015,51 @@ class MainWindow(QMainWindow):
             print("[UI] ✔ スタートしました。初期盤面の自動設定フェーズを開始します。")
 
         else:
-            self._stop_recording_session()
+            was_snapshot_active = self.snapshot_timer.isActive()
+            was_elapsed_active = self.elapsed_timer.isActive()
+            self.snapshot_timer.stop()
+            self.elapsed_timer.stop()
+
+            finished = self._run_finish_dialog_and_save(close_app_after_save=True)
+            if not finished:
+                if self._is_ready and was_snapshot_active:
+                    self.snapshot_timer.start()
+                if self._is_ready and was_elapsed_active:
+                    self.elapsed_timer.start()
 
     def _fetch_snapshot_from_phone(self):
-        if self.is_processing:
+        """非同期ポーリング開始口（UIスレッドをブロックせずバックグラウンドで取得する）。"""
+        if self._closing or not self._is_ready:
             return
+        with self._worker_lock:
+            if self._poll_in_flight:
+                return
+            self._poll_in_flight = True
+            self._poll_counter += 1
+            fetch_preview = (self._poll_counter % 3 == 1)
 
         target_urls = []
         if self.viewer_ip:
             target_urls.append(f"http://{self.viewer_ip}:8080/snapshot")
-
         target_urls.extend([
             "http://127.0.0.1:8080/snapshot",
             f"http://{self._get_local_ip()}:8080/snapshot",
         ])
 
-        for url in target_urls:
-            try:
-                self.is_processing = True
-                req = urllib.request.Request(url, headers={'User-Agent': 'GobanRecorder'})
-                with urllib.request.urlopen(req, timeout=0.8) as response:
-                    png_data = response.read()
-                    if png_data:
-                        # レスポンスヘッダにフレームシーケンスやタイムスタンプがあれば取得し、なければ新規シーケンスを採番
+        self._io_executor.submit(self._poll_snapshot_worker, target_urls, fetch_preview)
+
+    def _poll_snapshot_worker(self, target_urls: list[str], fetch_preview: bool):
+        try:
+            if self._closing or not self._is_ready:
+                return
+            for url in target_urls:
+                try:
+                    req = urllib.request.Request(url, headers={'User-Agent': 'GobanRecorder'})
+                    with urllib.request.urlopen(req, timeout=0.6) as response:
+                        png_data = response.read()
+                        if not png_data:
+                            continue
+
                         hdr_seq = response.headers.get("X-Frame-Seq")
                         hdr_ts = response.headers.get("X-Frame-Timestamp-Ms")
                         if hdr_seq and hdr_seq.isdigit():
@@ -882,27 +1069,29 @@ class MainWindow(QMainWindow):
                         else:
                             seq_val = self._latest_png_seq + 1
 
+                        jpeg_data = None
+                        if fetch_preview:
+                            try:
+                                preview_url = url.replace("/snapshot", "/preview")
+                                req_prev = urllib.request.Request(preview_url, headers={'User-Agent': 'GobanRecorder'})
+                                with urllib.request.urlopen(req_prev, timeout=0.8) as resp_prev:
+                                    jpeg_data = resp_prev.read()
+                            except Exception:
+                                pass
+
                         if png_data == self._latest_png_bytes and seq_val == self._latest_png_seq:
+                            if jpeg_data:
+                                self._latest_jpeg_bytes = jpeg_data
+                                self._preview_ready.emit(jpeg_data)
                             break
 
-                        jpeg_data = None
-                        try:
-                            preview_url = url.replace("/snapshot", "/preview")
-                            req_prev = urllib.request.Request(preview_url, headers={'User-Agent': 'GobanRecorder'})
-                            with urllib.request.urlopen(req_prev, timeout=1.5) as resp_prev:
-                                jpeg_data = resp_prev.read()
-                        except Exception as e:
-                            print(f"[Debug] ⚠️ プレビュー画像取得失敗: {e} (URL: {preview_url})")
-
-                        self._latest_png_seq = seq_val
-                        self._latest_png_recv_time = time.monotonic()
-                        self._on_images_received(jpeg_data, png_data)
+                        self._on_images_received(jpeg_data, png_data, seq_hint=seq_val)
                         break
-            except Exception:
-                pass
-            finally:
-                self.is_processing = False
-            break
+                except Exception:
+                    continue
+        finally:
+            with self._worker_lock:
+                self._poll_in_flight = False
 
     def _on_board_clicked(self, col: int, row: int):
         if self.view_stack.currentIndex() != 1:
@@ -920,7 +1109,11 @@ class MainWindow(QMainWindow):
         self.view_stack.setCurrentIndex(1)
 
     def update_game_status(self, move_count: int, next_color_char: str, black_captures: int, white_captures: int):
-        """着手確定時に手数・次手番・アゲハマ表示を更新する。"""
+        """着手確定時に手数・次手番・アゲハマ表示を更新し、第一手確定で経過時計を開始する。"""
+        if move_count >= 1:
+            self.start_elapsed_clock_if_needed()
+        self._consecutive_invalid_count = 0
+
         if next_color_char == "B":
             turn_str = "黒番 (●)"
         elif next_color_char == "W":
@@ -930,103 +1123,163 @@ class MainWindow(QMainWindow):
         self.label_turn_info.setText(f"手数: {move_count}手目  |  次手番: {turn_str}")
         self.label_captures.setText(f"アゲ石: 黒: {black_captures}個 | 白: {white_captures}個")
 
+        if (
+            self._auto_resume_test_move_limit is not None
+            and move_count >= self._auto_resume_test_move_limit
+            and self._segment_auto_switch_done_for_move != move_count
+        ):
+            self._segment_auto_switch_done_for_move = move_count
+            glm = getattr(getattr(self, "controller", None), "game_loop_manager", None)
+            base_board = (
+                glm.current_board_state
+                if glm is not None
+                else self.board_widget.board_state
+            )
+            self._switch_to_silent_resumed_segment(
+                base_board,
+                reason=f"手順{move_count}手到達（テスト条件）",
+            )
+
     @Slot(str)
     def _on_server_log(self, message: str):
         print(f"[Server Log] {message}")
 
+    @Slot(bytes)
+    def _update_preview_pixmap(self, jpeg_data: bytes):
+        if self._closing or not jpeg_data:
+            return
+        q_img = QImage.fromData(jpeg_data)
+        if q_img.isNull():
+            return
+        pixmap = QPixmap.fromImage(q_img)
+        target_size = self.live_preview_label.size()
+        scaled_pixmap = pixmap.scaled(
+            target_size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        x = max(0, (scaled_pixmap.width() - target_size.width()) // 2)
+        y = max(0, (scaled_pixmap.height() - target_size.height()) // 2)
+        cropped_pixmap = scaled_pixmap.copy(x, y, target_size.width(), target_size.height())
+        self.live_preview_label.setPixmap(cropped_pixmap)
+
     @Slot(bytes, bytes)
-    def _on_images_received(self, jpeg_data, png_data):
+    def _on_images_received(self, jpeg_data, png_data, seq_hint: int | None = None):
+        if self._closing:
+            return
+
         is_new_png = False
+        seq_val = self._latest_png_seq
         if png_data:
             if png_data != self._latest_png_bytes:
                 is_new_png = True
                 self._prev_png_bytes = self._latest_png_bytes
                 self._latest_png_bytes = png_data
-                if self._latest_png_seq <= self._last_processed_png_seq:
-                    self._latest_png_seq = self._last_processed_png_seq + 1
+                if seq_hint is not None and seq_hint > self._latest_png_seq:
+                    seq_val = seq_hint
+                elif self._latest_png_seq <= self._last_processed_png_seq:
+                    seq_val = self._last_processed_png_seq + 1
+                else:
+                    seq_val = self._latest_png_seq + 1
+                self._latest_png_seq = seq_val
                 self._latest_png_recv_time = time.monotonic()
+
         if jpeg_data:
             self._latest_jpeg_bytes = jpeg_data
-
-        # ★ 全フレーム連番保存（received_images/）は停止し、不正検知時のみ D:\_Down へ保存する
-
-        if jpeg_data:
-            q_img = QImage.fromData(jpeg_data)
-            if not q_img.isNull():
-                pixmap = QPixmap.fromImage(q_img)
-                target_size = self.live_preview_label.size()
-
-                # ★ Jetpack Compose の ContentScale.Crop と同様の Center Crop 処理
-                scaled_pixmap = pixmap.scaled(
-                    target_size,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                x = max(0, (scaled_pixmap.width() - target_size.width()) // 2)
-                y = max(0, (scaled_pixmap.height() - target_size.height()) // 2)
-                cropped_pixmap = scaled_pixmap.copy(x, y, target_size.width(), target_size.height())
-
-                self.live_preview_label.setPixmap(cropped_pixmap)
+            if threading.current_thread() is threading.main_thread():
+                self._update_preview_pixmap(jpeg_data)
+            else:
+                self._preview_ready.emit(jpeg_data)
 
         if not png_data or not self._is_ready:
             return
 
-        if not is_new_png and self._latest_png_seq <= self._last_processed_png_seq:
+        if not is_new_png and seq_val <= self._last_processed_png_seq:
             return
 
-        current_seq = max(self._latest_png_seq, self._last_processed_png_seq + 1)
-        self._last_processed_png_seq = current_seq
+        # 推論ワーカーが稼働中なら古い待ち枠は上書き破棄し、最新フレームだけを保持する
+        with self._worker_lock:
+            self._pending_infer_job = (seq_val, png_data, self._latest_jpeg_bytes)
+            if not self._infer_in_flight:
+                self._infer_in_flight = True
+                self._infer_executor.submit(self._run_inference_worker)
 
-        nparr = np.frombuffer(png_data, np.uint8)
-        rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    def _run_inference_worker(self):
+        """バックグラウンドで最新フレームを 361交点 CNN 推論し、結果をメインスレッドへ送る。"""
+        while not self._closing:
+            with self._worker_lock:
+                job = self._pending_infer_job
+                self._pending_infer_job = None
+                if job is None:
+                    self._infer_in_flight = False
+                    return
 
-        if rectified_board is None:
-            print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
+            current_seq, png_data, jpeg_data = job
+            if not self._is_ready:
+                continue
+
+            try:
+                nparr = np.frombuffer(png_data, np.uint8)
+                rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if rectified_board is None:
+                    print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
+                    continue
+
+                if getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
+                    self._save_accepted_board_image(
+                        rectified_board,
+                        png_bytes=png_data,
+                        jpeg_bytes=jpeg_data,
+                        seq=current_seq,
+                    )
+
+                inference_engine = self._get_inference_engine()
+                if inference_engine is None:
+                    from goban_recorder.pipeline.inference_engine import InferenceEngine
+                    self._inference_engine = InferenceEngine()
+                    self._inference_engine.load_models()
+                    inference_engine = self._inference_engine
+
+                if inference_engine is None:
+                    continue
+
+                h, w = rectified_board.shape[:2]
+                geometry_grid = inference_engine.create_arithmetic_grid(float(w), float(h))
+                detected_matrix, _ = inference_engine.predict_stones(rectified_board, geometry_grid)
+
+                if detected_matrix is None:
+                    continue
+
+                current_matrix = []
+                black_stone_count = 0
+                white_stone_count = 0
+
+                for row in detected_matrix:
+                    row_list = []
+                    for stone in row:
+                        val = int(stone.value) if hasattr(stone, "value") else int(stone)
+                        if val == 1:
+                            black_stone_count += 1
+                        elif val == 2:
+                            white_stone_count += 1
+                        row_list.append(val)
+                    current_matrix.append(row_list)
+
+                self._last_processed_png_seq = max(self._last_processed_png_seq, current_seq)
+                self._inference_ready.emit(current_seq, current_matrix, black_stone_count, white_stone_count)
+
+            except Exception as e:
+                print(f"[Bridge] ⚠️ 推論ワーカー例外: {e}")
+
+    @Slot(int, object, int, int)
+    def _apply_inference_result_on_ui(
+        self, current_seq: int, current_matrix: list[list[int]], black_stone_count: int, white_stone_count: int
+    ):
+        """メインスレッド上で初期設定・手番判定・GameLoopManager 更新を安全に実行する。"""
+        if self._closing or not self._is_ready:
             return
-
-        # 新規フレームかつ干渉除外を通過した合格画像を保存
-        # 新規フレームかつ干渉除外を通過した合格画像と同時受信JPGを保存
-        self._save_accepted_board_image(
-            rectified_board,
-            png_bytes=png_data,
-            jpeg_bytes=self._latest_jpeg_bytes,
-            seq=current_seq,
-        )
 
         try:
-            inference_engine = self._get_inference_engine()
-            if inference_engine is None:
-                from goban_recorder.pipeline.inference_engine import InferenceEngine
-                self._inference_engine = InferenceEngine()
-                self._inference_engine.load_models()
-                inference_engine = self._inference_engine
-
-            if inference_engine is None:
-                return
-
-            # 1000x1000正方形画像から361交点を推論
-            h, w = rectified_board.shape[:2]
-            geometry_grid = inference_engine.create_arithmetic_grid(float(w), float(h))
-            detected_matrix, _ = inference_engine.predict_stones(rectified_board, geometry_grid)
-
-            if detected_matrix is None:
-                return
-
-            current_matrix = []
-            black_stone_count = 0
-            white_stone_count = 0
-
-            for row in detected_matrix:
-                row_list = []
-                for stone in row:
-                    val = int(stone.value) if hasattr(stone, "value") else int(stone)
-                    if val == 1:
-                        black_stone_count += 1
-                    elif val == 2:
-                        white_stone_count += 1
-                    row_list.append(val)
-                current_matrix.append(row_list)
-
             self._latest_detected_matrix = [r[:] for r in current_matrix]
 
             # ==================================================================
@@ -1112,6 +1365,7 @@ class MainWindow(QMainWindow):
                     if len(added_stones) == 1:
                         _, _, first_col = added_stones[0]
                         self._first_move_decided = True
+                        self.start_elapsed_clock_if_needed()
                         if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'sync_resumed_first_move_turn'):
                             self.controller.sync_resumed_first_move_turn(first_col)
                         else:
@@ -1133,7 +1387,14 @@ class MainWindow(QMainWindow):
             print(f"[Bridge] ⚠️ 例外発生: {e}")
 
     def closeEvent(self, event):
+        self._closing = True
+        self.snapshot_timer.stop()
+        self.stop_elapsed_clock()
+        with self._worker_lock:
+            self._pending_infer_job = None
         if hasattr(self, 'controller') and self.controller:
             self.controller.cleanup()
+        self._io_executor.shutdown(wait=False)
+        self._infer_executor.shutdown(wait=False)
         event.accept()
         

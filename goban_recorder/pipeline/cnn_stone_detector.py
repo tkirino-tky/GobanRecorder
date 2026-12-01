@@ -1,28 +1,35 @@
 """
 ファイル名: goban_recorder/pipeline/cnn_stone_detector.py
-説明: Android版（CnnStoneDetector.kt）と完全同一の幾何クランプ、TFLite推論、光飛び対策安全フィルタを実装したCNN石検出器
+説明: Android版（CnnStoneDetector.kt）と同一の幾何クランプ、TFLite推論、
+      光飛び対策安全フィルタを実装したCNN石検出器（361パッチ一括推論対応版）
 """
 
 import numpy as np
 import cv2
 import tensorflow as tf
 import threading
-from typing import List, Tuple, Any
+from typing import List, Tuple, Optional
+
 
 class CnnStoneDetector:
-    def __init__(self, model_path: str = None, interpreter: tf.lite.Interpreter = None):
-        # Android版と完全同一のパッチ設定（60x60px、半径30px）
+    def __init__(self, model_path: Optional[str] = None, interpreter: Optional[tf.lite.Interpreter] = None):
+        # パッチ設定（60x60px、半径30px）
         self.patch_size = 60
         self.patch_radius = 30
         self.confidence_threshold = 0.80
 
-        # クラスインデックス定義（Android版 INDEX_EMPTY=0, INDEX_BLACK=1, INDEX_WHITE=2 と完全一致）
+        # クラスインデックス定義（INDEX_EMPTY=0, INDEX_BLACK=1, INDEX_WHITE=2）
         self.INDEX_EMPTY = 0
         self.INDEX_BLACK = 1
         self.INDEX_WHITE = 2
 
-        # スレッド競合（クラッシュ・切断）を防ぐための排他ロック
+        # スレッド競合を防ぐための排他ロック
         self._lock = threading.Lock()
+
+        # バッチ推論管理
+        self._batch_ready: bool = False
+        self._batch_size: int = 361
+        self._fixed_batch_one: bool = False
 
         # TFLite Interpreter の初期化
         if interpreter is not None:
@@ -36,78 +43,197 @@ class CnnStoneDetector:
         if self.interpreter is not None:
             self.input_details = self.interpreter.get_input_details()
             self.output_details = self.interpreter.get_output_details()
+            self._prepare_batch_interpreter(self._batch_size)
 
-    def predict_probabilities(self, rectified_mat: np.ndarray, geometry_grid: List[List[Tuple[int, int]]]) -> np.ndarray:
-        """
-        19x19全交点の確率分布 [19][19][3] を算出する関数
-        ※ Android版 CnnStoneDetector.kt の predictProbabilities および coerceIn クランプ処理と完全同一
-        """
-        prob_grid = np.zeros((19, 19, 3), dtype=np.float32)
+    def _prepare_batch_interpreter(self, batch_count: int) -> bool:
+        """入力テンソル形状を確認し、361枚一括推論が可能ならリサイズして確保する。"""
+        if self.interpreter is None or self._fixed_batch_one:
+            return False
+        if self._batch_ready and self._batch_size == batch_count:
+            return True
+
+        try:
+            in_detail = self.interpreter.get_input_details()[0]
+            shape = in_detail.get("shape")
+            if shape is None or len(shape) != 4:
+                self._fixed_batch_one = True
+                return False
+
+            _, h, w, c = int(shape[0]), int(shape[1]), int(shape[2]), int(shape[3])
+            if h != self.patch_size or w != self.patch_size:
+                self._fixed_batch_one = True
+                return False
+
+            input_index = in_detail["index"]
+            self.interpreter.resize_tensor_input(input_index, [batch_count, h, w, c], strict=False)
+            self.interpreter.allocate_tensors()
+            self.input_details = self.interpreter.get_input_details()
+            self.output_details = self.interpreter.get_output_details()
+
+            out_shape = self.output_details[0].get("shape")
+            if out_shape is not None and len(out_shape) >= 2 and int(out_shape[0]) == batch_count:
+                self._batch_ready = True
+                self._batch_size = batch_count
+                print(f"[CnnStoneDetector] ⚡ 361パッチ一括推論を有効化しました (input={[batch_count, h, w, c]})")
+                return True
+
+            # 出力バッチ次元が追従しない場合は 1枚ずつ推論へ戻す
+            self.interpreter.resize_tensor_input(input_index, [1, h, w, c], strict=False)
+            self.interpreter.allocate_tensors()
+            self.input_details = self.interpreter.get_input_details()
+            self.output_details = self.interpreter.get_output_details()
+            self._fixed_batch_one = True
+            self._batch_ready = False
+            print("[CnnStoneDetector] ℹ モデルが単一バッチ固定のため、1枚ずつ推論モードを使用します。")
+            return False
+        except Exception as e:
+            try:
+                in_detail = self.interpreter.get_input_details()[0]
+                shape = in_detail.get("shape")
+                if shape is not None and len(shape) == 4:
+                    self.interpreter.resize_tensor_input(
+                        in_detail["index"], [1, int(shape[1]), int(shape[2]), int(shape[3])], strict=False
+                    )
+                    self.interpreter.allocate_tensors()
+                    self.input_details = self.interpreter.get_input_details()
+                    self.output_details = self.interpreter.get_output_details()
+            except Exception:
+                pass
+            self._fixed_batch_one = True
+            self._batch_ready = False
+            print(f"[CnnStoneDetector] ℹ 一括推論リサイズを見送り、通常推論へ切替: {e}")
+            return False
+
+    def _extract_patch_rgb_float(self, rectified_mat: np.ndarray, x: int, y: int) -> Optional[np.ndarray]:
+        """指定中心 (x, y) から 60x60px パッチを切り出し、RGB float32 (0..1) 配列を返す。"""
         max_rows, max_cols = rectified_mat.shape[:2]
+        x1 = x - self.patch_radius
+        y1 = y - self.patch_radius
 
-        if self.interpreter is None:
+        safe_x1 = max(0, min(x1, max(0, max_cols - self.patch_size)))
+        safe_y1 = max(0, min(y1, max(0, max_rows - self.patch_size)))
+
+        patch = rectified_mat[safe_y1:safe_y1 + self.patch_size, safe_x1:safe_x1 + self.patch_size]
+        if patch.shape[0] != self.patch_size or patch.shape[1] != self.patch_size:
+            return None
+
+        rgb_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB)
+        return rgb_patch.astype(np.float32) / 255.0
+
+    def _run_batch_inference_locked(self, batch_tensor: np.ndarray) -> Optional[np.ndarray]:
+        """(361, 60, 60, 3) の float32 テンソルを 1回の invoke() で推論する。"""
+        try:
+            in_detail = self.input_details[0]
+            out_detail = self.output_details[0]
+            tensor_data = batch_tensor
+
+            if in_detail["dtype"] == np.uint8:
+                tensor_data = np.clip(batch_tensor * 255.0, 0, 255).astype(np.uint8)
+            elif in_detail["dtype"] == np.float16:
+                tensor_data = batch_tensor.astype(np.float16)
+
+            self.interpreter.set_tensor(in_detail["index"], tensor_data)
+            self.interpreter.invoke()
+            raw_out = self.interpreter.get_tensor(out_detail["index"])
+
+            if out_detail["dtype"] == np.uint8:
+                q_scale, q_zp = out_detail.get("quantization", (0.0, 0))
+                if q_scale:
+                    raw_out = (raw_out.astype(np.float32) - q_zp) * q_scale
+                else:
+                    raw_out = raw_out.astype(np.float32) / 255.0
+            else:
+                raw_out = raw_out.astype(np.float32)
+
+            if raw_out.ndim == 2 and raw_out.shape[0] == 361:
+                return raw_out.reshape(19, 19, -1)[:, :, :3]
+            if raw_out.ndim == 3 and raw_out.shape[0] == 361:
+                return raw_out[:, :3].reshape(19, 19, 3)
+            return None
+        except Exception as e:
+            print(f"[CnnStoneDetector] 一括推論エラー（単一推論へ切替）: {e}")
+            self._batch_ready = False
+            self._fixed_batch_one = True
+            return None
+
+    def predict_probabilities(
+        self, rectified_mat: np.ndarray, geometry_grid: List[List[Tuple[int, int]]]
+    ) -> np.ndarray:
+        """19x19全交点の確率分布 [19][19][3] を算出する。"""
+        prob_grid = np.zeros((19, 19, 3), dtype=np.float32)
+        prob_grid[:, :, 0] = 1.0
+
+        if self.interpreter is None or rectified_mat is None or rectified_mat.size == 0:
             return prob_grid
 
+        patches: List[Optional[np.ndarray]] = []
+        valid_indices: List[int] = []
+        valid_tensors: List[np.ndarray] = []
+
+        for row in range(19):
+            for col in range(19):
+                x, y = geometry_grid[row][col]
+                norm_patch = self._extract_patch_rgb_float(rectified_mat, x, y)
+                patches.append(norm_patch)
+                if norm_patch is not None:
+                    valid_indices.append(row * 19 + col)
+                    valid_tensors.append(norm_patch)
+
         with self._lock:
-            try:
-                for row in range(19):
-                    for col in range(19):
-                        x, y = geometry_grid[row][col]
+            if len(valid_tensors) == 361 and self._prepare_batch_interpreter(361):
+                batch_arr = np.stack(valid_tensors, axis=0)
+                batch_probs = self._run_batch_inference_locked(batch_arr)
+                if batch_probs is not None:
+                    return batch_probs
 
-                        # Android版と完全同一の範囲計算
-                        x1 = x - self.patch_radius
-                        y1 = y - self.patch_radius
-
-                        # Androidの coerceIn(0, maxOf(0, maxCols - patchSize)) と完全同等の安全クランプ
-                        safe_x1 = max(0, min(x1, max(0, max_cols - self.patch_size)))
-                        safe_y1 = max(0, min(y1, max(0, max_rows - self.patch_size)))
-
-                        # 60x60pxパッチの切り出し
-                        patch = rectified_mat[safe_y1:safe_y1 + self.patch_size, safe_x1:safe_x1 + self.patch_size]
-
-                        if patch.shape[0] == self.patch_size and patch.shape[1] == self.patch_size:
-                            prob_grid[row][col] = self._run_inference_probs_locked(patch)
-
-            except Exception as e:
-                print(f"[CnnStoneDetector] 確率予測中にエラーが発生しました: {e}")
+            for idx, norm_patch in zip(valid_indices, valid_tensors):
+                r = idx // 19
+                c = idx % 19
+                prob_grid[r][c] = self._run_inference_probs_locked(norm_patch)
 
         return prob_grid
 
-    def _run_inference_probs_locked(self, color_mat: np.ndarray) -> np.ndarray:
-        """
-        単一パッチ（60x60px）に対するTFLite推論を実行
-        ※ Android版 runInferenceProbs と完全同一の BGR->RGB変換 および 0〜1正規化
-        """
+    def _run_inference_probs_locked(self, norm_rgb_patch: np.ndarray) -> np.ndarray:
+        """単一パッチ（60x60px, 正規化済みRGB float32）に対するTFLite推論を実行。"""
         try:
-            # BGRからRGBへ変換 (学習時のデータ形式に一致)
-            rgb_patch = cv2.cvtColor(color_mat, cv2.COLOR_BGR2RGB)
+            in_detail = self.input_details[0]
+            out_detail = self.output_details[0]
 
-            # 0〜1のfloat32配列へ変換 (60, 60, 3)
-            input_tensor = rgb_patch.astype(np.float32) / 255.0
-            input_tensor = np.expand_dims(input_tensor, axis=0)
+            input_tensor = np.expand_dims(norm_rgb_patch, axis=0)
+            if in_detail["dtype"] == np.uint8:
+                input_tensor = np.clip(input_tensor * 255.0, 0, 255).astype(np.uint8)
+            elif in_detail["dtype"] == np.float16:
+                input_tensor = input_tensor.astype(np.float16)
 
-            self.interpreter.set_tensor(self.input_details[0]['index'], input_tensor)
+            self.interpreter.set_tensor(in_detail["index"], input_tensor)
             self.interpreter.invoke()
-            
-            output_data = self.interpreter.get_tensor(self.output_details[0]['index'])
-            return output_data[0]  # shape: (3,)
+            output_data = self.interpreter.get_tensor(out_detail["index"])[0]
 
+            if out_detail["dtype"] == np.uint8:
+                q_scale, q_zp = out_detail.get("quantization", (0.0, 0))
+                if q_scale:
+                    output_data = (output_data.astype(np.float32) - q_zp) * q_scale
+                else:
+                    output_data = output_data.astype(np.float32) / 255.0
+            else:
+                output_data = output_data.astype(np.float32)
+
+            return output_data[:3]
         except Exception as e:
             print(f"[CnnStoneDetector] 推論実行エラー: {e}")
             return np.array([1.0, 0.0, 0.0], dtype=np.float32)
 
-    def aggregate_inferences(self, frame_probs_list: List[np.ndarray]) -> Tuple[List[List[int]], List[List[bool]]]:
-        """
-        確率分布から最終的な盤面状態（石の色・確信度）を決定する関数
-        ※ Android版 CnnStoneDetector.kt の aggregateInferences と完全同一の安全フィルタ（光飛び対策）
-        """
+    def aggregate_inferences(
+        self, frame_probs_list: List[np.ndarray]
+    ) -> Tuple[List[List[int]], List[List[bool]]]:
+        """確率分布から最終的な盤面状態（石の色・確信度）を決定する（光飛び対策安全フィルタ維持）。"""
         board_layout = [[0 for _ in range(19)] for _ in range(19)]
         certainty_layout = [[True for _ in range(19)] for _ in range(19)]
 
         if not frame_probs_list:
             return board_layout, certainty_layout
 
-        probs_map = frame_probs_list[0]  # shape: (19, 19, 3)
+        probs_map = frame_probs_list[0]
 
         for row in range(19):
             for col in range(19):
@@ -115,19 +241,15 @@ class CnnStoneDetector:
 
                 max_index = int(np.argmax(probs))
                 max_val = float(probs[max_index])
-
                 winning_class = max_index
 
-                # ★【光飛び対策安全フィルタ：偽白石防止（Android版完全一致）】
-                # 白石(INDEX_WHITE)と判定されても確率が0.80未満の場合はノイズとみなしEMPTY（空白）へ変換
+                # 光飛び対策安全フィルタ：偽白石防止
                 if winning_class == self.INDEX_WHITE and max_val < self.confidence_threshold:
                     winning_class = self.INDEX_EMPTY
 
-                predicted_color = winning_class  # 0: EMPTY, 1: BLACK, 2: WHITE
+                predicted_color = winning_class
 
-                # ★【光飛び対策安全フィルタ：黒石ハイライト補正（Android版完全一致）】
-                # 黒石と判定され、確率が 0.80 未満であっても、白石の確率が極めて低い（0.05未満）場合は
-                # 表面テカリ（ハイライト）によるスコア下落とみなし確信度 true とする
+                # 光飛び対策安全フィルタ：黒石ハイライト補正
                 if winning_class == self.INDEX_EMPTY:
                     is_certain = True
                 elif winning_class == self.INDEX_BLACK:
@@ -141,10 +263,10 @@ class CnnStoneDetector:
 
         return board_layout, certainty_layout
 
-    def detect_stones(self, rectified_mat: np.ndarray, geometry_grid: List[List[Tuple[int, int]]]) -> Tuple[List[List[int]], List[List[bool]]]:
-        """
-        単一フレーム解析エントリーポイント
-        """
+    def detect_stones(
+        self, rectified_mat: np.ndarray, geometry_grid: List[List[Tuple[int, int]]]
+    ) -> Tuple[List[List[int]], List[List[bool]]]:
+        """単一フレーム解析エントリーポイント。"""
         single_probs = self.predict_probabilities(rectified_mat, geometry_grid)
         return self.aggregate_inferences([single_probs])
     
