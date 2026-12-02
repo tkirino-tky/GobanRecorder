@@ -1,11 +1,8 @@
 """
 ファイル名: goban_recorder/processing/game_loop_manager.py
 説明: 確定済み基準盤面との比較、手番・囲碁ルール（打ち上げ）検証、
-      pending_1 -> pending_2 -> 確定 の基本ループおよび
-      1) 1手・2手連続変化（手番石1＋次手番石1）の受け入れ
-      2) 3手以上の変化・ルール不整合・pending 再現不能時の論理矛盾判定と pending 破棄
-      3) 不正・論理矛盾判定時の座標ログ出力および通知シグナル
-      に対応したメインループ管理（手番 next_turn_color を本クラスで集中管理・明示確定）
+      および論理矛盾チェックによる即時基準盤面更新を行うメインループ管理
+      （手番 next_turn_color を本クラスで集中管理・明示確定）
 """
 
 import logging
@@ -80,22 +77,17 @@ def simulate_move_and_captures(
     return True, captured_list, next_board, ""
 
 
-def evaluate_and_validate_move(
-    prev_board: List[List[int]],
-    curr_board: List[List[int]],
-    expected_color: Optional[int] = None,
-    board_size: int = 19,
-) -> Tuple[str, Dict[str, Any]]:
-    """
-    確定済み基準盤面 prev_board と現在の推論盤面 curr_board を比較し、
-    1. 次の手番（expected_color）の石が1つだけ増えているか
-    2. 基準盤面にその着手を適用した際のルール上の打ち上げ（アゲハマ）と、
-       実際の相手石の減少（および盤面全体）が一致するか
-    を検証する。
-    """
-    added_stones = []
-    removed_stones = []
-    changed_color_stones = []
+def compute_board_diff(
+    prev_board: List[List[int]], curr_board: List[List[int]], board_size: int = 19
+) -> Tuple[
+    List[Tuple[int, int, int]],
+    List[Tuple[int, int, int]],
+    List[Tuple[int, int, int, int]],
+]:
+    """2つの盤面を比較し、(追加石, 除去石, 色反転石) を返す純粋関数。"""
+    added_stones: List[Tuple[int, int, int]] = []
+    removed_stones: List[Tuple[int, int, int]] = []
+    changed_color_stones: List[Tuple[int, int, int, int]] = []
 
     for r in range(board_size):
         for c in range(board_size):
@@ -109,6 +101,121 @@ def evaluate_and_validate_move(
             elif p != 0 and curr != 0 and p != curr:
                 changed_color_stones.append((r, c, p, curr))
 
+    return added_stones, removed_stones, changed_color_stones
+
+
+def validate_single_step(
+    base_board: List[List[int]],
+    row: int,
+    col: int,
+    color: int,
+    removed_stones: List[Tuple[int, int, int]],
+    expected_color: Optional[int] = None,
+    board_size: int = 19,
+) -> Tuple[bool, Dict[str, Any]]:
+    """基準盤面に対する単一着手のルール・手番・打ち上げ整合性を検証する純粋関数。"""
+    if expected_color is not None and color != expected_color:
+        exp_name = "黒" if expected_color == 1 else "白"
+        det_name = "黒" if color == 1 else "白"
+        return False, {"reason": f"手番不一致（期待: {exp_name}, 検出: {det_name}）"}
+
+    is_valid, expected_captured, expected_next_board, reason = simulate_move_and_captures(
+        base_board, row, col, color, board_size
+    )
+    if not is_valid:
+        return False, {"reason": reason}
+
+    opponent_color = 2 if color == 1 else 1
+    if any(rem_color != opponent_color for _, _, rem_color in removed_stones):
+        return False, {"reason": "手番側の石が不正に消えています。"}
+
+    actual_removed_coords = sorted([(rr, rc) for rr, rc, _ in removed_stones])
+    if actual_removed_coords != expected_captured:
+        return False, {
+            "reason": (
+                f"打ち上げ石の不整合（ルール計算: {len(expected_captured)}個, "
+                f"実検出: {len(actual_removed_coords)}個）"
+            )
+        }
+
+    return True, {
+        "row": row,
+        "col": col,
+        "color": color,
+        "captured": expected_captured,
+        "captured_count": len(expected_captured),
+        "next_board": expected_next_board,
+    }
+
+
+def plan_two_step_sequence(
+    base_board: List[List[int]],
+    first_move: Tuple[int, int, int],
+    second_move: Tuple[int, int, int],
+    removed_stones: List[Tuple[int, int, int]],
+    expected_first_color: int,
+    board_size: int = 19,
+) -> Tuple[bool, List[Dict[str, Any]], str]:
+    """
+    基準盤面が1手分遅れた間に2手連続（手番石1＋次手番石1）が進んだケースを検証し、
+    確定すべき着手リストを返す純粋関数。
+    """
+    r1, c1, col1 = first_move
+    r2, c2, col2 = second_move
+
+    if col1 != expected_first_color:
+        return False, [], f"2手連続変化の初手手番不一致（期待: {expected_first_color}, 検出: {col1}）"
+
+    expected_second_color = 2 if col1 == 1 else 1
+    if col2 != expected_second_color:
+        return False, [], f"2手連続変化の2手目手番不一致（期待: {expected_second_color}, 検出: {col2}）"
+
+    removed_by_coord = {(rr, rc): rcol for rr, rc, rcol in removed_stones}
+    if any(rcol == col1 for rcol in removed_by_coord.values()):
+        return False, [], "2手連続変化中に初手側の石が不正に消えています。"
+
+    ok1, expected_cap1, board_after_1, reason1 = simulate_move_and_captures(
+        base_board, r1, c1, col1, board_size
+    )
+    if not ok1:
+        return False, [], f"1手目ルール不整合: {reason1}"
+
+    ok2, expected_cap2, board_after_2, reason2 = simulate_move_and_captures(
+        board_after_1, r2, c2, col2, board_size
+    )
+    if not ok2:
+        return False, [], f"2手目ルール不整合: {reason2}"
+
+    # 1手目で取られた石は2手目以降に盤面から消えている必要がある
+    for cap_coord in expected_cap1:
+        if board_after_2[cap_coord[0]][cap_coord[1]] != 0:
+            return False, [], "1手目の打ち上げ石が新盤面に残存しています。"
+
+    all_expected_removed = sorted(set(expected_cap1) | set(expected_cap2))
+    actual_removed_coords = sorted(removed_by_coord.keys())
+    if actual_removed_coords != all_expected_removed:
+        return False, [], (
+            f"2手連続変化の打ち上げ石不整合（期待: {len(all_expected_removed)}個, "
+            f"実検出: {len(actual_removed_coords)}個）"
+        )
+
+    return True, [
+        {"row": r1, "col": c1, "color": col1},
+        {"row": r2, "col": c2, "color": col2},
+    ], ""
+
+
+def evaluate_and_validate_move(
+    prev_board: List[List[int]],
+    curr_board: List[List[int]],
+    expected_color: Optional[int] = None,
+    board_size: int = 19,
+) -> Tuple[str, Dict[str, Any]]:
+    """確定済み基準盤面 prev_board と現在の推論盤面 curr_board を比較・検証する。"""
+    added_stones, removed_stones, changed_color_stones = compute_board_diff(
+        prev_board, curr_board, board_size
+    )
+
     if not added_stones and not removed_stones and not changed_color_stones:
         return "NO_CHANGE", {}
 
@@ -117,27 +224,11 @@ def evaluate_and_validate_move(
 
     if len(added_stones) == 1:
         r, c, color = added_stones[0]
-
-        if expected_color is not None and color != expected_color:
-            exp_name = "黒" if expected_color == 1 else "白"
-            det_name = "黒" if color == 1 else "白"
-            return "INVALID", {"reason": f"手番不一致（期待: {exp_name}, 検出: {det_name}）"}
-
-        is_valid, expected_captured, expected_next_board, reason = simulate_move_and_captures(
-            prev_board, r, c, color, board_size
+        is_ok, info = validate_single_step(
+            prev_board, r, c, color, removed_stones, expected_color=expected_color, board_size=board_size
         )
-        if not is_valid:
-            return "INVALID", {"reason": reason}
-
-        opponent_color = 2 if color == 1 else 1
-        if any(rem_color != opponent_color for _, _, rem_color in removed_stones):
-            return "INVALID", {"reason": "手番側の石が不正に消えています。"}
-
-        actual_removed_coords = sorted([(rr, rc) for rr, rc, _ in removed_stones])
-        if actual_removed_coords != expected_captured:
-            return "INVALID", {
-                "reason": f"打ち上げ石の不整合（ルール計算: {len(expected_captured)}個, 実検出: {len(actual_removed_coords)}個）"
-            }
+        if not is_ok:
+            return "INVALID", info
 
         move_info = {
             "row": r,
@@ -146,14 +237,14 @@ def evaluate_and_validate_move(
             "added_stones": added_stones,
             "captured": removed_stones,
             "removed_stones": removed_stones,
-            "captured_count": len(expected_captured),
-            "next_board": expected_next_board,
+            "captured_count": info["captured_count"],
+            "next_board": info["next_board"],
             "flag": "NORMAL",
             "ambiguous": False,
         }
         return "NORMAL", move_info
 
-    elif len(added_stones) > 1:
+    if len(added_stones) > 1:
         forced_board = [r[:] for r in prev_board]
         for ar, ac, acol in added_stones:
             forced_board[ar][ac] = acol
@@ -174,8 +265,7 @@ def evaluate_and_validate_move(
 class GameLoopManager(QObject):
     """
     対局ループ中の手番（next_turn_color）と確定済み基準盤面を単一箇所で管理するクラス。
-    手番の変更は initialize_board / set_next_turn_color / _commit_single_move / reset_state のみで行い、
-    次の手番も明示的に指定する。
+    pending 待ちを行わず、論理矛盾がなければ基準盤面を即時更新する。
     """
     state_changed = Signal(str)
     warning_triggered = Signal(str)
@@ -200,14 +290,6 @@ class GameLoopManager(QObject):
         self.move_history: List[Dict[str, Any]] = []
         self.is_running = False
 
-        # pending_stage: 0=なし, 1=pending_1, 2=pending_2（確定）
-        self.pending_stage: int = 0
-        self.pending_added_stones: List[Tuple[int, int, int]] = []
-        self.pending_removed_stones: List[Tuple[int, int, int]] = []
-        self.pending_status: Optional[str] = None
-        self.pending_details: Optional[Dict[str, Any]] = None
-        self.required_consecutive_frames: int = 2
-
     @property
     def next_turn_color(self) -> int:
         """現在の次手番（1: 黒, 2: 白）を返す。"""
@@ -224,36 +306,15 @@ class GameLoopManager(QObject):
             self.turn_updated.emit(self._next_turn_color)
 
     def set_next_turn_color(self, turn_color: int, reason: str = "外部確定"):
-        """手番を明示設定するための公式窓口（外部からの直接代入を避ける）。"""
+        """手番を明示設定するための公式窓口。"""
         self._set_turn_internal(turn_color, reason=reason)
 
     def _clear_pending(self):
-        self.pending_stage = 0
-        self.pending_added_stones = []
-        self.pending_removed_stones = []
-        self.pending_status = None
-        self.pending_details = None
-
-    def _diff_from_base(
-        self, base_board: List[List[int]], curr_board: List[List[int]]
-    ) -> Tuple[List[Tuple[int, int, int]], List[Tuple[int, int, int]], List[Tuple[int, int, int, int]]]:
-        added = []
-        removed = []
-        color_flipped = []
-        for r in range(self.board_size):
-            for c in range(self.board_size):
-                p = base_board[r][c]
-                curr = curr_board[r][c]
-                if p == 0 and curr != 0:
-                    added.append((r, c, curr))
-                elif p != 0 and curr == 0:
-                    removed.append((r, c, p))
-                elif p != 0 and curr != 0 and p != curr:
-                    color_flipped.append((r, c, p, curr))
-        return added, removed, color_flipped
+        """後方互換用の無害なクリア処理（pending 廃止済み）。"""
+        return
 
     def _commit_single_move(self, r: int, c: int, color: int, ambiguous: bool = False):
-        """1手分の着手を基準盤面へ反映し、着手番号を付与して記録し、次の手番を明示的に設定する。"""
+        """1手分の着手を基準盤面へ即座に反映し、着手番号を付与して記録し、次の手番を設定する。"""
         is_valid, expected_captured, expected_next_board, _ = simulate_move_and_captures(
             self.current_board_state, r, c, color, self.board_size
         )
@@ -300,33 +361,6 @@ class GameLoopManager(QObject):
 
         self.move_confirmed.emit(r, c, color_char, move_num, cap_count)
 
-    def _commit_pending_candidate(self):
-        """
-        pending 候補（1個または2個連続まで）を確定させる。
-        3個以上の変化は論理矛盾として事前にはじく。
-        """
-        added_list = list(self.pending_added_stones)
-        count = len(added_list)
-        self._clear_pending()
-
-        if count == 0:
-            return
-
-        if count == 1:
-            r, c, col = added_list[0]
-            amb = (col != self._next_turn_color)
-            self._commit_single_move(r, c, col, ambiguous=amb)
-            return
-
-        if count == 2:
-            # 手番の石 -> 次の手番の石 の順に1手ずつ確定
-            for r, c, col in added_list:
-                self._commit_single_move(r, c, col, ambiguous=False)
-            return
-
-        coords = [(r, c) for (r, c, _) in added_list]
-        self._report_invalid_change(f"3手以上の同時変化({count}個)のため論理矛盾", coords, [])
-
     def initialize_board(self, initial_board: List[List[int]], next_turn_color: int = 1):
         """初期設定完了時に確定済み基準盤面と次手番をセットする。"""
         self.current_board_state = [row[:] for row in initial_board]
@@ -334,7 +368,6 @@ class GameLoopManager(QObject):
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
-        self._clear_pending()
         self.turn_updated.emit(self._next_turn_color)
 
     def start_loop(self):
@@ -356,77 +389,46 @@ class GameLoopManager(QObject):
         """後から AMBIGUOUS 属性が付与された着手レコードを抽出して返す。"""
         return [dict(rec) for rec in self.move_history if rec.get("ambiguous") is True]
 
-    def _report_invalid_change(self, reason: str, added_coords: List[Tuple[int, int]], removed_coords: List[Tuple[int, int]]):
-        """論理矛盾・不正な盤面変化を検知した際に pending を破棄し、ログ出力と通知シグナルを送出する。"""
-        self._clear_pending()
+    def _report_invalid_change(
+        self, reason: str, added_coords: List[Tuple[int, int]], removed_coords: List[Tuple[int, int]]
+    ):
+        """論理矛盾・不正な盤面変化を検知した際に基準盤面を保持したままログ出力と通知を送出する。"""
         print(
-            f"[Debug GLM] ⚠️ 論理矛盾・不正な石変化のため pending 破棄および通知: {reason} "
+            f"[Debug GLM] ⚠️ 論理矛盾・不正な石変化を検知: {reason} "
             f"added_coords={added_coords}, removed_coords={removed_coords}"
         )
         self.invalid_move_detected.emit(reason, added_coords, removed_coords)
 
-    def _advance_pending(self, candidate_added: List[Tuple[int, int, int]], candidate_removed: List[Tuple[int, int]]):
-        """
-        候補石リストをもとに pending_1 -> pending_2 -> 確定 を進める共通処理。
-        pending 候補が再現不能（消滅・不一致）になった場合や3手以上になった場合は
-        論理矛盾として即座に破棄・通知する。
-        """
-        if len(candidate_added) > 2:
-            coords = [(r, c) for (r, c, _) in candidate_added]
-            self._report_invalid_change(f"候補石数({len(candidate_added)})が2手を超過", coords, [])
+    def _handle_two_step_rapid_change(
+        self,
+        added_turn: List[Tuple[int, int, int]],
+        added_opp: List[Tuple[int, int, int]],
+        removed_stones: List[Tuple[int, int, int]],
+    ):
+        """手番の石1個＋次の手番の石1個の同時変化を検証し、矛盾がなければ順次即時確定する。"""
+        first_move = sorted(added_turn)[0]
+        second_move = sorted(added_opp)[0]
+        ok, planned_moves, reason = plan_two_step_sequence(
+            self.current_board_state,
+            first_move,
+            second_move,
+            removed_stones,
+            expected_first_color=self._next_turn_color,
+            board_size=self.board_size,
+        )
+        if not ok:
+            coords = [(first_move[0], first_move[1]), (second_move[0], second_move[1])]
+            rem_coords = [(r, c) for (r, c, _) in removed_stones]
+            self._report_invalid_change(reason, coords, rem_coords)
             return
 
-        if self.pending_stage == 0:
-            self.pending_stage = 1
-            self.pending_added_stones = list(candidate_added)
-            self.pending_removed_stones = list(candidate_removed)
-            print(
-                f"[Debug GLM] pending_1 (石数={len(self.pending_added_stones)}, "
-                f"追加={self.pending_added_stones}, 減少相手石={self.pending_removed_stones})"
-            )
-            return
-
-        prev_added_set = set(self.pending_added_stones)
-        curr_added_set = set(candidate_added)
-
-        # 前回 pending していた石が再現できない場合は論理矛盾として破棄・通知
-        if not prev_added_set.issubset(curr_added_set):
-            missing_coords = [(r, c) for (r, c, _) in sorted(list(prev_added_set - curr_added_set))]
-            self._report_invalid_change("pending石が再現不能（消滅・不一致）", missing_coords, [])
-            return
-
-        extra_added = sorted(list(curr_added_set - prev_added_set))
-        if len(extra_added) > 0:
-            if len(candidate_added) > 2:
-                coords = [(r, c) for (r, c, _) in candidate_added]
-                self._report_invalid_change("追加石が3手以上となり論理矛盾", coords, [])
-                return
-
-            if self.pending_stage >= self.required_consecutive_frames:
-                print(f"[Debug GLM] pending_{self.pending_stage} 確定と同時に新規追加石 {extra_added} を検知")
-                self._commit_pending_candidate()
-                self.pending_stage = 1
-                self.pending_added_stones = list(candidate_added)
-                self.pending_removed_stones = list(candidate_removed)
-                print(f"[Debug GLM] 引き継ぎ新規 pending_1: {self.pending_added_stones}")
-            else:
-                coords = [(r, c) for (r, c, _) in extra_added]
-                self._report_invalid_change("pending確定前に追加変化が発生し論理矛盾", coords, [])
-            return
-
-        self.pending_stage += 1
-        print(f"[Debug GLM] pending_{self.pending_stage} (継続)")
-
-        if self.pending_stage >= self.required_consecutive_frames:
-            self._commit_pending_candidate()
+        for mv in planned_moves:
+            self._commit_single_move(mv["row"], mv["col"], mv["color"], ambiguous=False)
 
     def process_board_matrix(self, board_matrix: List[List[int]]):
         """
-        1000x1000画像からCNN推論済みの 19x19 盤面マトリックスを受け取り、
-        次の手番の石の増加（1個）を軸に妥当な盤面変化のみを pending_1 -> pending_2 -> 確定 へ進める。
-        例外として、手番の石が1個かつ次の手番の石が1個同時に増えている場合は、
-        まず手番の石を処理し、次にその次の手番の石を処理する（pending 段階を経て確定）。
-        3手以上の変化やルール不整合は論理矛盾として通知する。
+        19x19 盤面マトリックスを受け取り、論理矛盾がないか検証したうえで
+        基準盤面を即時更新・着手確定する。
         """
         if not self.is_running or board_matrix is None:
             print(f"[Debug GLM] 早期リターン: is_running={self.is_running}, board_matrix={board_matrix is not None}")
@@ -437,14 +439,11 @@ class GameLoopManager(QObject):
             for row in board_matrix
         ]
 
-        added_from_base, removed_from_base, flipped_from_base = self._diff_from_base(
-            self.current_board_state, clean_matrix
+        added_from_base, removed_from_base, flipped_from_base = compute_board_diff(
+            self.current_board_state, clean_matrix, self.board_size
         )
 
         if not added_from_base and not removed_from_base and not flipped_from_base:
-            if self.pending_stage != 0:
-                print("[Debug GLM] 基準盤面と同一に戻ったため pending 候補を消滅")
-                self._clear_pending()
             print(f"[Debug GLM] NO_CHANGE (次手番:{self._next_turn_color})")
             return
 
@@ -464,19 +463,10 @@ class GameLoopManager(QObject):
         added_turn = [(r, c, col) for (r, c, col) in added_from_base if col == turn_color]
         added_opp = [(r, c, col) for (r, c, col) in added_from_base if col == opp_color]
         removed_turn = [(r, c, col) for (r, c, col) in removed_from_base if col == turn_color]
-        removed_opp = [(r, c) for (r, c, col) in removed_from_base if col == opp_color]
 
-        # 例外事象: 手番の石1個＋次の手番の石1個が同時に増えている場合
-        # まず手番の石（added_turn）、次にその次の手番の石（added_opp）の順で pending 処理する
-        is_two_step_exception = (
-            len(added_turn) == 1
-            and len(added_opp) == 1
-            and len(removed_turn) == 0
-        )
-
-        if is_two_step_exception:
-            candidate_added = sorted(added_turn) + sorted(added_opp)
-            self._advance_pending(candidate_added, removed_opp)
+        # 例外事象: 基準盤面が1手分遅れた間に「手番の石1個＋次の手番の石1個」が見えた場合
+        if len(added_turn) == 1 and len(added_opp) == 1 and len(removed_turn) == 0:
+            self._handle_two_step_rapid_change(added_turn, added_opp, removed_from_base)
             return
 
         if len(added_opp) > 0 or len(removed_turn) > 0:
@@ -495,10 +485,26 @@ class GameLoopManager(QObject):
             return
 
         if len(added_turn) == 0:
-            print(f"[Debug GLM] 次手番の増加なし変化を破棄 (removed_opp={removed_opp})")
+            rem_opp_coords = [(r, c) for (r, c, col) in removed_from_base if col == opp_color]
+            print(f"[Debug GLM] 次手番の増加なし変化を破棄 (removed_opp={rem_opp_coords})")
             return
 
-        self._advance_pending(sorted(added_turn), removed_opp)
+        r, c, col = added_turn[0]
+        is_ok, info = validate_single_step(
+            self.current_board_state,
+            r,
+            c,
+            col,
+            removed_from_base,
+            expected_color=turn_color,
+            board_size=self.board_size,
+        )
+        if not is_ok:
+            rem_coords = [(rr, rc) for (rr, rc, _) in removed_from_base]
+            self._report_invalid_change(info.get("reason", "ルール不整合"), [(r, c)], rem_coords)
+            return
+
+        self._commit_single_move(r, c, col, ambiguous=False)
 
     def process_frame(self, frame_bgr, corners):
         if not self.is_running or not self.inference_engine or frame_bgr is None:
@@ -521,7 +527,6 @@ class GameLoopManager(QObject):
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
-        self._clear_pending()
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
         
