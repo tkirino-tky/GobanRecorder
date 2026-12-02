@@ -23,4 +23,9 @@ class DebugConfig:
     # - False: D:\_Down\GobanRecorder_Accepted への保存を行いません
     # - True: D:\_Down\GobanRecorder_Accepted への保存を有効にします
     SAVE_ACCEPTED_DEBUG = False
+
+    # 🎛 interference_log.csv 等の干渉ログ出力を制御するフラグ
+    # - False: 干渉ログの出力を行いません
+    # - True: 干渉ログの出力を有効にします
+    SAVE_INTERFERENCE_LOG = False
     

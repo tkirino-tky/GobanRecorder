@@ -117,8 +117,9 @@ class AppController(QObject):
             return
 
         start_mode = getattr(self.game_settings, "start_mode", StartMode.NORMAL)
+        is_resume = (start_mode == StartMode.RESUME)
         self._reset_resume_state(
-            is_resumed=(start_mode == StartMode.RESUME),
+            is_resumed=is_resume,
             initial_board=board_matrix,
         )
 
@@ -128,7 +129,9 @@ class AppController(QObject):
             self.game_tree = GameTree(GameSettings(), initial_board=board_matrix)
 
         self.game_loop_manager.game_tree = self.game_tree
-        self.game_loop_manager.initialize_board(board_matrix, next_turn_color=next_turn_color)
+        # 中途再開時は最初の着手色から手番が確定するまで次手番を未確定扱い（1で初期化し初手確定時に同期）
+        init_turn = 1 if is_resume else next_turn_color
+        self.game_loop_manager.initialize_board(board_matrix, next_turn_color=init_turn)
 
         self._update_left_board_widget(board_matrix)
 
@@ -144,6 +147,8 @@ class AppController(QObject):
         中途再開時に最初に着手された石の色（1:黒, 2:白）から最初の手番を確定し、
         次手番を相手番（3 - first_color）に合わせる。
         """
+        if first_color not in (1, 2):
+            return
         if self.is_resumed_game and not self.first_move_turn_decided:
             self.first_move_turn_decided = True
             next_color = 2 if first_color == 1 else 1
@@ -251,3 +256,4 @@ class AppController(QObject):
             self.game_loop_manager.stop_loop()
             self.game_loop_manager.reset_state()
         self.stop_camera()
+        

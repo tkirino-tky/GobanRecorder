@@ -74,11 +74,11 @@ class MainWindow(QMainWindow):
         self.elapsed_timer.setInterval(1000)
         self.elapsed_timer.timeout.connect(self._on_elapsed_timer_tick)
 
-        # 静かな中途再開切替（テスト用50手到達トリガ / 連続不正トリガ）
+        # 静かな中途再開切替（テスト用50手到達トリガ / 論理矛盾発生時即座切替）
         self._auto_resume_test_move_limit: int | None = 50
         self._segment_auto_switch_done_for_move: int = -1
         self._consecutive_invalid_count: int = 0
-        self._max_consecutive_invalid_before_resume: int = 5
+        self._max_consecutive_invalid_before_resume: int = 1
 
         # 不正判定時の診断画像保存用（直前フレーム・現在フレーム・推論行列・クールダウン管理）
         self._prev_png_bytes = None
@@ -129,6 +129,73 @@ class MainWindow(QMainWindow):
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    # --------------------------------------------------------------------------
+    # 状態アクセスの独立ヘルパー群（スレッド間の直接競合・副作用連鎖を防止）
+    # --------------------------------------------------------------------------
+    def _reset_frame_and_worker_state_locked(self):
+        """_worker_lock 保持中にフレーム追跡と推論待ち状態を初期化する。"""
+        self._prev_png_bytes = None
+        self._latest_png_bytes = None
+        self._latest_png_seq = 0
+        self._latest_png_recv_time = 0.0
+        self._last_processed_png_seq = 0
+        self._latest_jpeg_bytes = None
+        self._pending_infer_job = None
+
+    def _reset_frame_and_worker_state(self):
+        """フレーム追跡と推論待ち状態を安全に初期化する。"""
+        with self._worker_lock:
+            self._reset_frame_and_worker_state_locked()
+
+    def _clear_pending_infer_job(self):
+        """未処理の推論待ちジョブだけを安全に破棄する。"""
+        with self._worker_lock:
+            self._pending_infer_job = None
+
+    def _register_new_png_locked(self, png_data: bytes, seq_hint: int | None) -> tuple[bool, int]:
+        """_worker_lock 保持中に新着 PNG の更新可否とシーケンス番号を決定する。"""
+        if png_data == self._latest_png_bytes:
+            return False, self._latest_png_seq
+
+        self._prev_png_bytes = self._latest_png_bytes
+        self._latest_png_bytes = png_data
+        if seq_hint is not None and seq_hint > self._latest_png_seq:
+            seq_val = seq_hint
+        elif self._latest_png_seq <= self._last_processed_png_seq:
+            seq_val = self._last_processed_png_seq + 1
+        else:
+            seq_val = self._latest_png_seq + 1
+
+        self._latest_png_seq = seq_val
+        self._latest_png_recv_time = time.monotonic()
+        return True, seq_val
+
+    def _enqueue_or_start_inference_locked(self, seq_val: int, png_data: bytes, jpeg_data: bytes | None) -> bool:
+        """_worker_lock 保持中に最新推論ジョブを登録し、ワーカー起動が必要かを返す。"""
+        self._pending_infer_job = (seq_val, png_data, jpeg_data)
+        if not self._infer_in_flight:
+            self._infer_in_flight = True
+            return True
+        return False
+
+    def _pop_next_inference_job(self) -> tuple[int, bytes, bytes | None] | None:
+        """次の推論ジョブを取り出す。空なら _infer_in_flight を False に戻す。"""
+        with self._worker_lock:
+            if self._closing:
+                self._infer_in_flight = False
+                return None
+            job = self._pending_infer_job
+            self._pending_infer_job = None
+            if job is None:
+                self._infer_in_flight = False
+            return job
+
+    def _mark_png_seq_processed(self, seq_val: int):
+        """処理完了した PNG シーケンス番号を記録する。"""
+        with self._worker_lock:
+            if seq_val > self._last_processed_png_seq:
+                self._last_processed_png_seq = seq_val
 
     # --------------------------------------------------------------------------
     # 経過時計制御（第一手確定で開始・STOPで停止）
@@ -407,7 +474,11 @@ class MainWindow(QMainWindow):
 
     @Slot(str, list, list)
     def _on_invalid_move_detected(self, reason: str, added_coords: list, removed_coords: list):
-        """不正な石変化を検知した瞬間に診断画像を保存し、継続不能時は静かに中途再開へ切り替える。"""
+        """論理矛盾・不正な石変化を検知した瞬間に pending を破棄し、現状盤面から中途再開へ切り替える。"""
+        glm = getattr(getattr(self, "controller", None), "game_loop_manager", None)
+        if glm is not None and hasattr(glm, "_clear_pending"):
+            glm._clear_pending()
+
         self._consecutive_invalid_count += 1
 
         if getattr(DebugConfig, "SAVE_INVALID_DEBUG", False):
@@ -455,7 +526,7 @@ class MainWindow(QMainWindow):
         ):
             self._switch_to_silent_resumed_segment(
                 self._latest_detected_matrix,
-                reason=f"連続不正石変化({self._consecutive_invalid_count}回): {reason}",
+                reason=f"論理矛盾検知({self._consecutive_invalid_count}回): {reason}",
             )
 
     def _init_menu_bar(self):
@@ -542,17 +613,11 @@ class MainWindow(QMainWindow):
         self._initial_board_for_sgf = None
         self._segment_auto_switch_done_for_move = -1
         self._consecutive_invalid_count = 0
-        self._prev_png_bytes = None
-        self._latest_png_bytes = None
-        self._latest_png_seq = 0
-        self._latest_png_recv_time = 0.0
-        self._last_processed_png_seq = 0
         self._latest_detected_matrix = None
         self._last_invalid_sig = None
         self._accepted_session_dir = None
         self._accepted_saved_count = 0
-        with self._worker_lock:
-            self._pending_infer_job = None
+        self._reset_frame_and_worker_state()
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -933,8 +998,7 @@ class MainWindow(QMainWindow):
         self._is_initial_loaded = False
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
-        with self._worker_lock:
-            self._pending_infer_job = None
+        self._clear_pending_infer_job()
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -973,15 +1037,9 @@ class MainWindow(QMainWindow):
             self._first_move_decided = False
             self._segment_auto_switch_done_for_move = -1
             self._consecutive_invalid_count = 0
-            self._prev_png_bytes = None
-            self._latest_png_bytes = None
-            self._latest_png_seq = 0
-            self._latest_png_recv_time = 0.0
-            self._last_processed_png_seq = 0
             self._latest_detected_matrix = None
             self._last_invalid_sig = None
-            with self._worker_lock:
-                self._pending_infer_job = None
+            self._reset_frame_and_worker_state()
             self._start_accepted_session_dir()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
@@ -1027,6 +1085,35 @@ class MainWindow(QMainWindow):
                 if self._is_ready and was_elapsed_active:
                     self.elapsed_timer.start()
 
+    def _build_snapshot_urls(self) -> list[str]:
+        """スナップショット取得先URLの一覧を組み立てる。"""
+        urls = []
+        if self.viewer_ip:
+            urls.append(f"http://{self.viewer_ip}:8080/snapshot")
+        urls.extend([
+            "http://127.0.0.1:8080/snapshot",
+            f"http://{self._get_local_ip()}:8080/snapshot",
+        ])
+        return urls
+
+    def _http_get_bytes(self, url: str, timeout: float) -> tuple[bytes | None, dict]:
+        """指定URLからバイト列とヘッダを取得する純粋な通信ヘルパー。"""
+        req = urllib.request.Request(url, headers={'User-Agent': 'GobanRecorder'})
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = response.read()
+            headers = dict(response.headers.items())
+            return (data if data else None), headers
+
+    def _extract_seq_from_headers(self, headers: dict, fallback_seq: int) -> int:
+        """レスポンスヘッダからフレーム連番またはタイムスタンプを抽出する。"""
+        hdr_seq = headers.get("X-Frame-Seq")
+        hdr_ts = headers.get("X-Frame-Timestamp-Ms")
+        if hdr_seq and str(hdr_seq).isdigit():
+            return int(hdr_seq)
+        if hdr_ts and str(hdr_ts).isdigit():
+            return int(hdr_ts)
+        return fallback_seq
+
     def _fetch_snapshot_from_phone(self):
         """非同期ポーリング開始口（UIスレッドをブロックせずバックグラウンドで取得する）。"""
         if self._closing or not self._is_ready:
@@ -1037,56 +1124,43 @@ class MainWindow(QMainWindow):
             self._poll_in_flight = True
             self._poll_counter += 1
             fetch_preview = (self._poll_counter % 3 == 1)
+            fallback_seq = self._latest_png_seq + 1
 
-        target_urls = []
-        if self.viewer_ip:
-            target_urls.append(f"http://{self.viewer_ip}:8080/snapshot")
-        target_urls.extend([
-            "http://127.0.0.1:8080/snapshot",
-            f"http://{self._get_local_ip()}:8080/snapshot",
-        ])
+        target_urls = self._build_snapshot_urls()
+        self._io_executor.submit(self._poll_snapshot_worker, target_urls, fetch_preview, fallback_seq)
 
-        self._io_executor.submit(self._poll_snapshot_worker, target_urls, fetch_preview)
-
-    def _poll_snapshot_worker(self, target_urls: list[str], fetch_preview: bool):
+    def _poll_snapshot_worker(self, target_urls: list[str], fetch_preview: bool, fallback_seq: int):
+        """バックグラウンドで最新スナップショット（と任意でプレビュー）を取得する。"""
         try:
             if self._closing or not self._is_ready:
                 return
             for url in target_urls:
                 try:
-                    req = urllib.request.Request(url, headers={'User-Agent': 'GobanRecorder'})
-                    with urllib.request.urlopen(req, timeout=0.6) as response:
-                        png_data = response.read()
-                        if not png_data:
-                            continue
+                    png_data, headers = self._http_get_bytes(url, timeout=0.6)
+                    if not png_data:
+                        continue
 
-                        hdr_seq = response.headers.get("X-Frame-Seq")
-                        hdr_ts = response.headers.get("X-Frame-Timestamp-Ms")
-                        if hdr_seq and hdr_seq.isdigit():
-                            seq_val = int(hdr_seq)
-                        elif hdr_ts and hdr_ts.isdigit():
-                            seq_val = int(hdr_ts)
-                        else:
-                            seq_val = self._latest_png_seq + 1
+                    seq_val = self._extract_seq_from_headers(headers, fallback_seq)
+                    jpeg_data = None
+                    if fetch_preview:
+                        try:
+                            preview_url = url.replace("/snapshot", "/preview")
+                            jpeg_data, _ = self._http_get_bytes(preview_url, timeout=0.8)
+                        except Exception:
+                            pass
 
-                        jpeg_data = None
-                        if fetch_preview:
-                            try:
-                                preview_url = url.replace("/snapshot", "/preview")
-                                req_prev = urllib.request.Request(preview_url, headers={'User-Agent': 'GobanRecorder'})
-                                with urllib.request.urlopen(req_prev, timeout=0.8) as resp_prev:
-                                    jpeg_data = resp_prev.read()
-                            except Exception:
-                                pass
+                    with self._worker_lock:
+                        is_same_frame = (png_data == self._latest_png_bytes and seq_val == self._latest_png_seq)
+                        if jpeg_data:
+                            self._latest_jpeg_bytes = jpeg_data
 
-                        if png_data == self._latest_png_bytes and seq_val == self._latest_png_seq:
-                            if jpeg_data:
-                                self._latest_jpeg_bytes = jpeg_data
-                                self._preview_ready.emit(jpeg_data)
-                            break
-
-                        self._on_images_received(jpeg_data, png_data, seq_hint=seq_val)
+                    if is_same_frame:
+                        if jpeg_data:
+                            self._preview_ready.emit(jpeg_data)
                         break
+
+                    self._on_images_received(jpeg_data, png_data, seq_hint=seq_val)
+                    break
                 except Exception:
                     continue
         finally:
@@ -1168,61 +1242,91 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
 
-        is_new_png = False
-        seq_val = self._latest_png_seq
-        if png_data:
-            if png_data != self._latest_png_bytes:
-                is_new_png = True
-                self._prev_png_bytes = self._latest_png_bytes
-                self._latest_png_bytes = png_data
-                if seq_hint is not None and seq_hint > self._latest_png_seq:
-                    seq_val = seq_hint
-                elif self._latest_png_seq <= self._last_processed_png_seq:
-                    seq_val = self._last_processed_png_seq + 1
-                else:
-                    seq_val = self._latest_png_seq + 1
-                self._latest_png_seq = seq_val
-                self._latest_png_recv_time = time.monotonic()
+        should_submit = False
+        seq_val = 0
+        jpeg_for_preview = jpeg_data
+
+        with self._worker_lock:
+            if jpeg_data:
+                self._latest_jpeg_bytes = jpeg_data
+            else:
+                jpeg_for_preview = self._latest_jpeg_bytes
+
+            if png_data:
+                is_new_png, seq_val = self._register_new_png_locked(png_data, seq_hint)
+                if self._is_ready and (is_new_png or seq_val > self._last_processed_png_seq):
+                    should_submit = self._enqueue_or_start_inference_locked(
+                        seq_val, png_data, jpeg_for_preview
+                    )
 
         if jpeg_data:
-            self._latest_jpeg_bytes = jpeg_data
             if threading.current_thread() is threading.main_thread():
                 self._update_preview_pixmap(jpeg_data)
             else:
                 self._preview_ready.emit(jpeg_data)
 
-        if not png_data or not self._is_ready:
-            return
+        if should_submit:
+            self._infer_executor.submit(self._run_inference_worker)
 
-        if not is_new_png and seq_val <= self._last_processed_png_seq:
-            return
+    def _decode_and_predict_matrix(self, png_data: bytes) -> tuple[np.ndarray | None, list[list[int]] | None]:
+        """PNG バイト列をデコードして 19x19 盤面行列へ変換する純粋な解析処理。"""
+        nparr = np.frombuffer(png_data, np.uint8)
+        rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if rectified_board is None:
+            print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
+            return None, None
 
-        # 推論ワーカーが稼働中なら古い待ち枠は上書き破棄し、最新フレームだけを保持する
-        with self._worker_lock:
-            self._pending_infer_job = (seq_val, png_data, self._latest_jpeg_bytes)
-            if not self._infer_in_flight:
-                self._infer_in_flight = True
-                self._infer_executor.submit(self._run_inference_worker)
+        inference_engine = self._get_inference_engine()
+        if inference_engine is None:
+            from goban_recorder.pipeline.inference_engine import InferenceEngine
+            self._inference_engine = InferenceEngine()
+            self._inference_engine.load_models()
+            inference_engine = self._inference_engine
+
+        if inference_engine is None:
+            return rectified_board, None
+
+        h, w = rectified_board.shape[:2]
+        geometry_grid = inference_engine.create_arithmetic_grid(float(w), float(h))
+        detected_matrix, _ = inference_engine.predict_stones(rectified_board, geometry_grid)
+        if detected_matrix is None:
+            return rectified_board, None
+
+        normalized_matrix = [
+            [
+                int(stone.value) if hasattr(stone, "value") else int(stone)
+                for stone in row
+            ]
+            for row in detected_matrix
+        ]
+        return rectified_board, normalized_matrix
+
+    def _count_stones(self, board_matrix: list[list[int]]) -> tuple[int, int]:
+        """19x19 盤面行列から黒石数と白石数を集計する。"""
+        black_count = 0
+        white_count = 0
+        for row in board_matrix:
+            for val in row:
+                if val == 1:
+                    black_count += 1
+                elif val == 2:
+                    white_count += 1
+        return black_count, white_count
 
     def _run_inference_worker(self):
         """バックグラウンドで最新フレームを 361交点 CNN 推論し、結果をメインスレッドへ送る。"""
-        while not self._closing:
-            with self._worker_lock:
-                job = self._pending_infer_job
-                self._pending_infer_job = None
-                if job is None:
-                    self._infer_in_flight = False
-                    return
+        while True:
+            job = self._pop_next_inference_job()
+            if job is None:
+                return
 
             current_seq, png_data, jpeg_data = job
             if not self._is_ready:
                 continue
 
             try:
-                nparr = np.frombuffer(png_data, np.uint8)
-                rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                if rectified_board is None:
-                    print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
+                rectified_board, current_matrix = self._decode_and_predict_matrix(png_data)
+                if rectified_board is None or current_matrix is None:
                     continue
 
                 if getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
@@ -1233,39 +1337,8 @@ class MainWindow(QMainWindow):
                         seq=current_seq,
                     )
 
-                inference_engine = self._get_inference_engine()
-                if inference_engine is None:
-                    from goban_recorder.pipeline.inference_engine import InferenceEngine
-                    self._inference_engine = InferenceEngine()
-                    self._inference_engine.load_models()
-                    inference_engine = self._inference_engine
-
-                if inference_engine is None:
-                    continue
-
-                h, w = rectified_board.shape[:2]
-                geometry_grid = inference_engine.create_arithmetic_grid(float(w), float(h))
-                detected_matrix, _ = inference_engine.predict_stones(rectified_board, geometry_grid)
-
-                if detected_matrix is None:
-                    continue
-
-                current_matrix = []
-                black_stone_count = 0
-                white_stone_count = 0
-
-                for row in detected_matrix:
-                    row_list = []
-                    for stone in row:
-                        val = int(stone.value) if hasattr(stone, "value") else int(stone)
-                        if val == 1:
-                            black_stone_count += 1
-                        elif val == 2:
-                            white_stone_count += 1
-                        row_list.append(val)
-                    current_matrix.append(row_list)
-
-                self._last_processed_png_seq = max(self._last_processed_png_seq, current_seq)
+                black_stone_count, white_stone_count = self._count_stones(current_matrix)
+                self._mark_png_seq_processed(current_seq)
                 self._inference_ready.emit(current_seq, current_matrix, black_stone_count, white_stone_count)
 
             except Exception as e:
@@ -1390,8 +1463,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
-        with self._worker_lock:
-            self._pending_infer_job = None
+        self._clear_pending_infer_job()
         if hasattr(self, 'controller') and self.controller:
             self.controller.cleanup()
         self._io_executor.shutdown(wait=False)

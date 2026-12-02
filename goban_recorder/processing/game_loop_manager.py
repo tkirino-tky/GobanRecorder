@@ -2,9 +2,9 @@
 ファイル名: goban_recorder/processing/game_loop_manager.py
 説明: 確定済み基準盤面との比較、手番・囲碁ルール（打ち上げ）検証、
       pending_1 -> pending_2 -> 確定 の基本ループおよび
-      1) 複数石同時増加（2個・3個等、3個時の前後Ambiguous付番）
-      2) pending_1 -> pending_2 遷移時に次の手番の石が重なるケース
-      3) 不正判定時の座標ログ出力および通知シグナル
+      1) 1手・2手連続変化（手番石1＋次手番石1）の受け入れ
+      2) 3手以上の変化・ルール不整合・pending 再現不能時の論理矛盾判定と pending 破棄
+      3) 不正・論理矛盾判定時の座標ログ出力および通知シグナル
       に対応したメインループ管理（手番 next_turn_color を本クラスで集中管理・明示確定）
 """
 
@@ -200,13 +200,13 @@ class GameLoopManager(QObject):
         self.move_history: List[Dict[str, Any]] = []
         self.is_running = False
 
-        # pending_stage: 0=なし, 1=pending_1, 2=pending_2, 3=確定段階
+        # pending_stage: 0=なし, 1=pending_1, 2=pending_2（確定）
         self.pending_stage: int = 0
         self.pending_added_stones: List[Tuple[int, int, int]] = []
         self.pending_removed_stones: List[Tuple[int, int, int]] = []
         self.pending_status: Optional[str] = None
         self.pending_details: Optional[Dict[str, Any]] = None
-        self.required_consecutive_frames: int = 3
+        self.required_consecutive_frames: int = 2
 
     @property
     def next_turn_color(self) -> int:
@@ -302,10 +302,8 @@ class GameLoopManager(QObject):
 
     def _commit_pending_candidate(self):
         """
-        pending 候補（1個または複数個）を確定させる。
-        - 1個の場合：通常確定（または手番・ルール不整合時は ambiguous 扱い）
-        - 2個の場合：手番順（手番石 -> 次手番石）に沿って順次確定
-        - 3個以上の場合：前後2手（最初と最後）を必ず ambiguous=True とし、全石を順次付番
+        pending 候補（1個または2個連続まで）を確定させる。
+        3個以上の変化は論理矛盾として事前にはじく。
         """
         added_list = list(self.pending_added_stones)
         count = len(added_list)
@@ -326,9 +324,8 @@ class GameLoopManager(QObject):
                 self._commit_single_move(r, c, col, ambiguous=False)
             return
 
-        for idx, (r, c, col) in enumerate(added_list):
-            is_amb = (idx == 0) or (idx == count - 1)
-            self._commit_single_move(r, c, col, ambiguous=is_amb)
+        coords = [(r, c) for (r, c, _) in added_list]
+        self._report_invalid_change(f"3手以上の同時変化({count}個)のため論理矛盾", coords, [])
 
     def initialize_board(self, initial_board: List[List[int]], next_turn_color: int = 1):
         """初期設定完了時に確定済み基準盤面と次手番をセットする。"""
@@ -360,15 +357,25 @@ class GameLoopManager(QObject):
         return [dict(rec) for rec in self.move_history if rec.get("ambiguous") is True]
 
     def _report_invalid_change(self, reason: str, added_coords: List[Tuple[int, int]], removed_coords: List[Tuple[int, int]]):
-        """不正な盤面変化をログ出力し、画像保存等の通知シグナルを送出する。"""
+        """論理矛盾・不正な盤面変化を検知した際に pending を破棄し、ログ出力と通知シグナルを送出する。"""
+        self._clear_pending()
         print(
-            f"[Debug GLM] ⚠️ 不正な石変化のためCNN判定を破棄: {reason} "
+            f"[Debug GLM] ⚠️ 論理矛盾・不正な石変化のため pending 破棄および通知: {reason} "
             f"added_coords={added_coords}, removed_coords={removed_coords}"
         )
         self.invalid_move_detected.emit(reason, added_coords, removed_coords)
 
-    def _advance_pending(self, candidate_added: List[Tuple[int, int, int]], candidate_removed: List[Tuple[int, int, int]]):
-        """候補石リストをもとに pending_1 -> pending_2 -> 確定 を進める共通処理。"""
+    def _advance_pending(self, candidate_added: List[Tuple[int, int, int]], candidate_removed: List[Tuple[int, int]]):
+        """
+        候補石リストをもとに pending_1 -> pending_2 -> 確定 を進める共通処理。
+        pending 候補が再現不能（消滅・不一致）になった場合や3手以上になった場合は
+        論理矛盾として即座に破棄・通知する。
+        """
+        if len(candidate_added) > 2:
+            coords = [(r, c) for (r, c, _) in candidate_added]
+            self._report_invalid_change(f"候補石数({len(candidate_added)})が2手を超過", coords, [])
+            return
+
         if self.pending_stage == 0:
             self.pending_stage = 1
             self.pending_added_stones = list(candidate_added)
@@ -382,14 +389,20 @@ class GameLoopManager(QObject):
         prev_added_set = set(self.pending_added_stones)
         curr_added_set = set(candidate_added)
 
+        # 前回 pending していた石が再現できない場合は論理矛盾として破棄・通知
         if not prev_added_set.issubset(curr_added_set):
-            self._clear_pending()
-            print("[Debug GLM] 前回pendingが消滅したためクリア（本フレーム破棄）")
+            missing_coords = [(r, c) for (r, c, _) in sorted(list(prev_added_set - curr_added_set))]
+            self._report_invalid_change("pending石が再現不能（消滅・不一致）", missing_coords, [])
             return
 
         extra_added = sorted(list(curr_added_set - prev_added_set))
         if len(extra_added) > 0:
-            if self.pending_stage >= 2:
+            if len(candidate_added) > 2:
+                coords = [(r, c) for (r, c, _) in candidate_added]
+                self._report_invalid_change("追加石が3手以上となり論理矛盾", coords, [])
+                return
+
+            if self.pending_stage >= self.required_consecutive_frames:
                 print(f"[Debug GLM] pending_{self.pending_stage} 確定と同時に新規追加石 {extra_added} を検知")
                 self._commit_pending_candidate()
                 self.pending_stage = 1
@@ -397,8 +410,8 @@ class GameLoopManager(QObject):
                 self.pending_removed_stones = list(candidate_removed)
                 print(f"[Debug GLM] 引き継ぎ新規 pending_1: {self.pending_added_stones}")
             else:
-                print("[Debug GLM] 単発(pending_1)のまま次変化が来たため pending をクリアして破棄")
-                self._clear_pending()
+                coords = [(r, c) for (r, c, _) in extra_added]
+                self._report_invalid_change("pending確定前に追加変化が発生し論理矛盾", coords, [])
             return
 
         self.pending_stage += 1
@@ -413,6 +426,7 @@ class GameLoopManager(QObject):
         次の手番の石の増加（1個）を軸に妥当な盤面変化のみを pending_1 -> pending_2 -> 確定 へ進める。
         例外として、手番の石が1個かつ次の手番の石が1個同時に増えている場合は、
         まず手番の石を処理し、次にその次の手番の石を処理する（pending 段階を経て確定）。
+        3手以上の変化やルール不整合は論理矛盾として通知する。
         """
         if not self.is_running or board_matrix is None:
             print(f"[Debug GLM] 早期リターン: is_running={self.is_running}, board_matrix={board_matrix is not None}")
@@ -439,13 +453,18 @@ class GameLoopManager(QObject):
             self._report_invalid_change("既存石の色反転", flipped_coords, [])
             return
 
+        if len(added_from_base) >= 3:
+            all_added_coords = [(r, c) for (r, c, _) in added_from_base]
+            self._report_invalid_change(f"同時増加石数={len(added_from_base)}（3手以上）", all_added_coords, [])
+            return
+
         turn_color = self._next_turn_color
         opp_color = 2 if turn_color == 1 else 1
 
         added_turn = [(r, c, col) for (r, c, col) in added_from_base if col == turn_color]
         added_opp = [(r, c, col) for (r, c, col) in added_from_base if col == opp_color]
         removed_turn = [(r, c, col) for (r, c, col) in removed_from_base if col == turn_color]
-        removed_opp = [(r, c, col) for (r, c, col) in removed_from_base if col == opp_color]
+        removed_opp = [(r, c) for (r, c, col) in removed_from_base if col == opp_color]
 
         # 例外事象: 手番の石1個＋次の手番の石1個が同時に増えている場合
         # まず手番の石（added_turn）、次にその次の手番の石（added_opp）の順で pending 処理する
@@ -457,7 +476,7 @@ class GameLoopManager(QObject):
 
         if is_two_step_exception:
             candidate_added = sorted(added_turn) + sorted(added_opp)
-            self._advance_pending(candidate_added, sorted(removed_opp))
+            self._advance_pending(candidate_added, removed_opp)
             return
 
         if len(added_opp) > 0 or len(removed_turn) > 0:
@@ -479,7 +498,7 @@ class GameLoopManager(QObject):
             print(f"[Debug GLM] 次手番の増加なし変化を破棄 (removed_opp={removed_opp})")
             return
 
-        self._advance_pending(sorted(added_turn), sorted(removed_opp))
+        self._advance_pending(sorted(added_turn), removed_opp)
 
     def process_frame(self, frame_bgr, corners):
         if not self.is_running or not self.inference_engine or frame_bgr is None:
@@ -505,3 +524,4 @@ class GameLoopManager(QObject):
         self._clear_pending()
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
+        

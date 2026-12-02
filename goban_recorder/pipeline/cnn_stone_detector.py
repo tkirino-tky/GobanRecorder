@@ -1,7 +1,7 @@
 """
 ファイル名: goban_recorder/pipeline/cnn_stone_detector.py
 説明: Android版（CnnStoneDetector.kt）と同一の幾何クランプ、TFLite推論、
-      光飛び対策安全フィルタを実装したCNN石検出器（361パッチ一括推論対応版）
+      光飛び対策安全フィルタを実装したCNN石検出器（361パッチ一括推論・前処理高速化版）
 """
 
 import numpy as np
@@ -104,21 +104,48 @@ class CnnStoneDetector:
             print(f"[CnnStoneDetector] ℹ 一括推論リサイズを見送り、通常推論へ切替: {e}")
             return False
 
-    def _extract_patch_rgb_float(self, rectified_mat: np.ndarray, x: int, y: int) -> Optional[np.ndarray]:
-        """指定中心 (x, y) から 60x60px パッチを切り出し、RGB float32 (0..1) 配列を返す。"""
+    def _extract_all_patches_rgb_float(
+        self, rectified_mat: np.ndarray, geometry_grid: List[List[Tuple[int, int]]]
+    ) -> Tuple[List[int], List[np.ndarray]]:
+        """
+        盤面全体を1回だけ RGB float32 (0..1) へ変換し、19x19全交点から
+        60x60px パッチを一括切り出して (有効インデックス一覧, パッチ配列一覧) を返す。
+        """
         max_rows, max_cols = rectified_mat.shape[:2]
-        x1 = x - self.patch_radius
-        y1 = y - self.patch_radius
+        if max_rows < self.patch_size or max_cols < self.patch_size:
+            return [], []
 
-        safe_x1 = max(0, min(x1, max(0, max_cols - self.patch_size)))
-        safe_y1 = max(0, min(y1, max(0, max_rows - self.patch_size)))
+        rgb_full = cv2.cvtColor(rectified_mat, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+        max_x1 = max_cols - self.patch_size
+        max_y1 = max_rows - self.patch_size
+        p_size = self.patch_size
+        p_rad = self.patch_radius
 
-        patch = rectified_mat[safe_y1:safe_y1 + self.patch_size, safe_x1:safe_x1 + self.patch_size]
-        if patch.shape[0] != self.patch_size or patch.shape[1] != self.patch_size:
-            return None
+        valid_indices: List[int] = []
+        valid_tensors: List[np.ndarray] = []
 
-        rgb_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB)
-        return rgb_patch.astype(np.float32) / 255.0
+        for row in range(19):
+            row_pts = geometry_grid[row]
+            for col in range(19):
+                x, y = row_pts[col]
+                sx1 = x - p_rad
+                if sx1 < 0:
+                    sx1 = 0
+                elif sx1 > max_x1:
+                    sx1 = max_x1
+
+                sy1 = y - p_rad
+                if sy1 < 0:
+                    sy1 = 0
+                elif sy1 > max_y1:
+                    sy1 = max_y1
+
+                patch = rgb_full[sy1:sy1 + p_size, sx1:sx1 + p_size]
+                if patch.shape[0] == p_size and patch.shape[1] == p_size:
+                    valid_indices.append(row * 19 + col)
+                    valid_tensors.append(patch)
+
+        return valid_indices, valid_tensors
 
     def _run_batch_inference_locked(self, batch_tensor: np.ndarray) -> Optional[np.ndarray]:
         """(361, 60, 60, 3) の float32 テンソルを 1回の invoke() で推論する。"""
@@ -166,22 +193,13 @@ class CnnStoneDetector:
         if self.interpreter is None or rectified_mat is None or rectified_mat.size == 0:
             return prob_grid
 
-        patches: List[Optional[np.ndarray]] = []
-        valid_indices: List[int] = []
-        valid_tensors: List[np.ndarray] = []
-
-        for row in range(19):
-            for col in range(19):
-                x, y = geometry_grid[row][col]
-                norm_patch = self._extract_patch_rgb_float(rectified_mat, x, y)
-                patches.append(norm_patch)
-                if norm_patch is not None:
-                    valid_indices.append(row * 19 + col)
-                    valid_tensors.append(norm_patch)
+        valid_indices, valid_tensors = self._extract_all_patches_rgb_float(rectified_mat, geometry_grid)
+        if not valid_tensors:
+            return prob_grid
 
         with self._lock:
             if len(valid_tensors) == 361 and self._prepare_batch_interpreter(361):
-                batch_arr = np.stack(valid_tensors, axis=0)
+                batch_arr = np.asarray(valid_tensors, dtype=np.float32)
                 batch_probs = self._run_batch_inference_locked(batch_arr)
                 if batch_probs is not None:
                     return batch_probs
