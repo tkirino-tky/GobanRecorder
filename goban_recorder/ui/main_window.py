@@ -5,8 +5,8 @@ r"""
       合格画像（CNNへ渡るフレーム）のセッション別保存（D:/_Down\GobanRecorder_Accepted）・
       プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移・
       第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
-      STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆最新枠優先推論・
-      ワーカースレッドからの右下プレビュー安全更新対応版）
+      STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆FIFOリングバッファ推論・
+      ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版）
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +42,7 @@ from goban_recorder.ui.board_widget import BoardWidget
 from goban_recorder.ui.game_model import GameTree, GameSettings, StartMode
 from goban_recorder.network.receiver_server import ReceiverServerManager
 from goban_recorder.models.game_state import GameState, BoardCoordinateStyle
+from goban_recorder.processing.fifo_frame_buffer import FifoFrameRingBuffer
 from goban_recorder.config import DebugConfig
 
 
@@ -97,11 +98,12 @@ class MainWindow(QMainWindow):
         self._accepted_session_dir: Path | None = None
         self._accepted_saved_count: int = 0
 
-        # 非同期ポーリング＆最新フレーム優先ワーカー制御
+        # 非同期ポーリング＆FIFOリングバッファ推論ワーカー制御
         self._worker_lock = threading.Lock()
         self._poll_in_flight = False
-        self._infer_in_flight = False
-        self._pending_infer_job: tuple[int, bytes, bytes | None] | None = None
+        self._infer_loop_running = False
+        self._frame_ring_buffer = FifoFrameRingBuffer()
+        self._frame_available_event = threading.Event()
         self._poll_counter: int = 0
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="GobanPollIO")
         self._infer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GobanInfer")
@@ -131,27 +133,36 @@ class MainWindow(QMainWindow):
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
 
     # --------------------------------------------------------------------------
-    # 状態アクセスの独立ヘルパー群（スレッド間の直接競合・副作用連鎖を防止）
+    # 状態アクセスの独立ヘルパー群（FIFOリングバッファと排他制御）
     # --------------------------------------------------------------------------
     def _reset_frame_and_worker_state_locked(self):
-        """_worker_lock 保持中にフレーム追跡と推論待ち状態を初期化する。"""
+        """_worker_lock 保持中にフレーム追跡と FIFO リングバッファを初期化する。"""
         self._prev_png_bytes = None
         self._latest_png_bytes = None
         self._latest_png_seq = 0
         self._latest_png_recv_time = 0.0
         self._last_processed_png_seq = 0
         self._latest_jpeg_bytes = None
-        self._pending_infer_job = None
+        self._frame_ring_buffer.clear()
 
     def _reset_frame_and_worker_state(self):
-        """フレーム追跡と推論待ち状態を安全に初期化する。"""
+        """フレーム追跡と FIFO リングバッファを安全に初期化する。"""
         with self._worker_lock:
             self._reset_frame_and_worker_state_locked()
 
     def _clear_pending_infer_job(self):
-        """未処理の推論待ちジョブだけを安全に破棄する。"""
+        """FIFO リングバッファ内の未処理フレームを安全に破棄する。"""
+        self._frame_ring_buffer.clear()
+
+    def _ensure_infer_worker_started(self):
+        """FIFO リングバッファを先着順で消費する推論ループを開始する（多重起動防止）。"""
         with self._worker_lock:
-            self._pending_infer_job = None
+            if self._closing:
+                return
+            if not self._infer_loop_running:
+                self._infer_loop_running = True
+                self._infer_executor.submit(self._run_inference_worker)
+        self._frame_available_event.set()
 
     def _register_new_png_locked(self, png_data: bytes, seq_hint: int | None) -> tuple[bool, int]:
         """_worker_lock 保持中に新着 PNG の更新可否とシーケンス番号を決定する。"""
@@ -170,26 +181,6 @@ class MainWindow(QMainWindow):
         self._latest_png_seq = seq_val
         self._latest_png_recv_time = time.monotonic()
         return True, seq_val
-
-    def _enqueue_or_start_inference_locked(self, seq_val: int, png_data: bytes, jpeg_data: bytes | None) -> bool:
-        """_worker_lock 保持中に最新推論ジョブを登録し、ワーカー起動が必要かを返す。"""
-        self._pending_infer_job = (seq_val, png_data, jpeg_data)
-        if not self._infer_in_flight:
-            self._infer_in_flight = True
-            return True
-        return False
-
-    def _pop_next_inference_job(self) -> tuple[int, bytes, bytes | None] | None:
-        """次の推論ジョブを取り出す。空なら _infer_in_flight を False に戻す。"""
-        with self._worker_lock:
-            if self._closing:
-                self._infer_in_flight = False
-                return None
-            job = self._pending_infer_job
-            self._pending_infer_job = None
-            if job is None:
-                self._infer_in_flight = False
-            return job
 
     def _mark_png_seq_processed(self, seq_val: int):
         """処理完了した PNG シーケンス番号を記録する。"""
@@ -999,6 +990,7 @@ class MainWindow(QMainWindow):
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
         self._clear_pending_infer_job()
+        self._frame_available_event.set()
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -1041,6 +1033,7 @@ class MainWindow(QMainWindow):
             self._last_invalid_sig = None
             self._reset_frame_and_worker_state()
             self._start_accepted_session_dir()
+            self._ensure_infer_worker_started()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
             self.input_white_name.setEnabled(False)
@@ -1130,7 +1123,7 @@ class MainWindow(QMainWindow):
         self._io_executor.submit(self._poll_snapshot_worker, target_urls, fetch_preview, fallback_seq)
 
     def _poll_snapshot_worker(self, target_urls: list[str], fetch_preview: bool, fallback_seq: int):
-        """バックグラウンドで最新スナップショット（と任意でプレビュー）を取得する。"""
+        """バックグラウンドでスナップショット（と任意でプレビュー）を取得し FIFO へ流す。"""
         try:
             if self._closing or not self._is_ready:
                 return
@@ -1239,11 +1232,11 @@ class MainWindow(QMainWindow):
 
     @Slot(bytes, bytes)
     def _on_images_received(self, jpeg_data, png_data, seq_hint: int | None = None):
+        """GobanViewer から届いた画像を受動的に FIFO リングバッファ末尾へ追加する。"""
         if self._closing:
             return
 
-        should_submit = False
-        seq_val = 0
+        pushed_seq: int | None = None
         jpeg_for_preview = jpeg_data
 
         with self._worker_lock:
@@ -1255,8 +1248,10 @@ class MainWindow(QMainWindow):
             if png_data:
                 is_new_png, seq_val = self._register_new_png_locked(png_data, seq_hint)
                 if self._is_ready and (is_new_png or seq_val > self._last_processed_png_seq):
-                    should_submit = self._enqueue_or_start_inference_locked(
-                        seq_val, png_data, jpeg_for_preview
+                    pushed_seq = self._frame_ring_buffer.push(
+                        png_data=png_data,
+                        jpeg_data=jpeg_for_preview,
+                        seq_hint=seq_val,
                     )
 
         if jpeg_data:
@@ -1265,16 +1260,18 @@ class MainWindow(QMainWindow):
             else:
                 self._preview_ready.emit(jpeg_data)
 
-        if should_submit:
-            self._infer_executor.submit(self._run_inference_worker)
+        if pushed_seq is not None:
+            self._ensure_infer_worker_started()
 
-    def _decode_and_predict_matrix(self, png_data: bytes) -> tuple[np.ndarray | None, list[list[int]] | None]:
-        """PNG バイト列をデコードして 19x19 盤面行列へ変換する純粋な解析処理。"""
+    def _decode_and_predict_matrix(self, png_data: bytes) -> tuple[np.ndarray | None, list[list[int]] | None, float, float]:
+        """PNG バイト列をデコードして 19x19 盤面行列へ変換する純粋な解析処理（decode_ms, infer_ms も返す）。"""
+        t_dec_start = time.perf_counter()
         nparr = np.frombuffer(png_data, np.uint8)
         rectified_board = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        decode_ms = (time.perf_counter() - t_dec_start) * 1000.0
         if rectified_board is None:
             print("[Debug] ⚠️ rectified_board のデコードに失敗しました。")
-            return None, None
+            return None, None, decode_ms, 0.0
 
         inference_engine = self._get_inference_engine()
         if inference_engine is None:
@@ -1284,13 +1281,15 @@ class MainWindow(QMainWindow):
             inference_engine = self._inference_engine
 
         if inference_engine is None:
-            return rectified_board, None
+            return rectified_board, None, decode_ms, 0.0
 
+        t_inf_start = time.perf_counter()
         h, w = rectified_board.shape[:2]
         geometry_grid = inference_engine.create_arithmetic_grid(float(w), float(h))
         detected_matrix, _ = inference_engine.predict_stones(rectified_board, geometry_grid)
+        infer_ms = (time.perf_counter() - t_inf_start) * 1000.0
         if detected_matrix is None:
-            return rectified_board, None
+            return rectified_board, None, decode_ms, infer_ms
 
         normalized_matrix = [
             [
@@ -1299,7 +1298,7 @@ class MainWindow(QMainWindow):
             ]
             for row in detected_matrix
         ]
-        return rectified_board, normalized_matrix
+        return rectified_board, normalized_matrix, decode_ms, infer_ms
 
     def _count_stones(self, board_matrix: list[list[int]]) -> tuple[int, int]:
         """19x19 盤面行列から黒石数と白石数を集計する。"""
@@ -1314,35 +1313,67 @@ class MainWindow(QMainWindow):
         return black_count, white_count
 
     def _run_inference_worker(self):
-        """バックグラウンドで最新フレームを 361交点 CNN 推論し、結果をメインスレッドへ送る。"""
-        while True:
-            job = self._pop_next_inference_job()
-            if job is None:
-                return
+        """
+        FIFO リングバッファの先頭から順次フレームを取り出して 361交点 CNN 推論を行い、
+        処理完了後にフレーム参照を解放する。バッファが空なら到着を待つ。
+        """
+        try:
+            while True:
+                if self._closing:
+                    return
 
-            current_seq, png_data, jpeg_data = job
-            if not self._is_ready:
-                continue
-
-            try:
-                rectified_board, current_matrix = self._decode_and_predict_matrix(png_data)
-                if rectified_board is None or current_matrix is None:
+                if not self._is_ready:
+                    self._frame_available_event.wait(timeout=0.1)
+                    self._frame_available_event.clear()
                     continue
 
-                if getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
-                    self._save_accepted_board_image(
-                        rectified_board,
-                        png_bytes=png_data,
-                        jpeg_bytes=jpeg_data,
-                        seq=current_seq,
-                    )
+                with self._frame_ring_buffer.acquire_head() as frame:
+                    if frame is None:
+                        self._frame_available_event.wait(timeout=0.1)
+                        self._frame_available_event.clear()
+                        continue
 
-                black_stone_count, white_stone_count = self._count_stones(current_matrix)
-                self._mark_png_seq_processed(current_seq)
-                self._inference_ready.emit(current_seq, current_matrix, black_stone_count, white_stone_count)
+                    if not self._is_ready or self._closing:
+                        continue
 
-            except Exception as e:
-                print(f"[Bridge] ⚠️ 推論ワーカー例外: {e}")
+                    current_seq = frame.seq
+                    png_data = frame.png_data
+                    jpeg_data = frame.jpeg_data
+
+                    try:
+                        t_cycle_start = time.perf_counter()
+                        rectified_board, current_matrix, decode_ms, infer_ms = self._decode_and_predict_matrix(png_data)
+                        if rectified_board is None or current_matrix is None:
+                            continue
+
+                        t_save_start = time.perf_counter()
+                        if getattr(DebugConfig, "SAVE_ACCEPTED_DEBUG", False):
+                            self._save_accepted_board_image(
+                                rectified_board,
+                                png_bytes=png_data,
+                                jpeg_bytes=jpeg_data,
+                                seq=current_seq,
+                            )
+                        save_ms = (time.perf_counter() - t_save_start) * 1000.0
+
+                        black_stone_count, white_stone_count = self._count_stones(current_matrix)
+                        self._mark_png_seq_processed(current_seq)
+                        worker_total_ms = (time.perf_counter() - t_cycle_start) * 1000.0
+                        print(
+                            f"[Perf] seq={current_seq} q_size={self._frame_ring_buffer.size()} "
+                            f"drop={self._frame_ring_buffer.dropped_count()} "
+                            f"decode={decode_ms:.1f}ms infer={infer_ms:.1f}ms "
+                            f"save={save_ms:.1f}ms worker_total={worker_total_ms:.1f}ms"
+                        )
+                        self._inference_ready.emit(current_seq, current_matrix, black_stone_count, white_stone_count)
+
+                    except Exception as e:
+                        print(f"[Bridge] ⚠️ 推論ワーカー例外: {e}")
+                    finally:
+                        del rectified_board, current_matrix
+        finally:
+            with self._worker_lock:
+                self._infer_loop_running = False
 
     @Slot(int, object, int, int)
     def _apply_inference_result_on_ui(
@@ -1352,6 +1383,7 @@ class MainWindow(QMainWindow):
         if self._closing or not self._is_ready:
             return
 
+        t_ui_start = time.perf_counter()
         try:
             self._latest_detected_matrix = [r[:] for r in current_matrix]
 
@@ -1456,6 +1488,9 @@ class MainWindow(QMainWindow):
                 if game_loop_manager and is_running:
                     game_loop_manager.process_board_matrix(current_matrix)
 
+            ui_ms = (time.perf_counter() - t_ui_start) * 1000.0
+            print(f"[Perf] seq={current_seq} ui_apply={ui_ms:.1f}ms")
+
         except Exception as e:
             print(f"[Bridge] ⚠️ 例外発生: {e}")
 
@@ -1463,7 +1498,8 @@ class MainWindow(QMainWindow):
         self._closing = True
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
-        self._clear_pending_infer_job()
+        self._frame_ring_buffer.close()
+        self._frame_available_event.set()
         if hasattr(self, 'controller') and self.controller:
             self.controller.cleanup()
         self._io_executor.shutdown(wait=False)
