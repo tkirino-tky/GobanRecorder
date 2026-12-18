@@ -205,6 +205,92 @@ def plan_two_step_sequence(
     ], ""
 
 
+# --- ここから追加: 相手番増加・自石減少および打ち上げなし複数増加の整合判定ヘルパー ---
+def _validate_opp_step_with_turn_captures(
+    base_board: List[List[int]],
+    opp_move: Tuple[int, int, int],
+    turn_color: int,
+    removed_stones: List[Tuple[int, int, int]],
+    board_size: int = 19,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """
+    next_turn の石が同数または減少し、相手番の石が1個増えたケースについて、
+    相手番の着手で turn_color 側の石がルール通りに打ち上げられたか検証する。
+    """
+    r_opp, c_opp, col_opp = opp_move
+    opp_color = 2 if turn_color == 1 else 1
+    if col_opp != opp_color:
+        return False, {}, "相手番の着手色が一致しません。"
+
+    if any(rcol != turn_color for _, _, rcol in removed_stones):
+        return False, {}, "相手番着手時の除去石に自色以外の石が含まれています。"
+
+    ok, expected_captured, expected_next_board, reason = simulate_move_and_captures(
+        base_board, r_opp, c_opp, opp_color, board_size
+    )
+    if not ok:
+        return False, {}, f"相手番着手ルール不整合: {reason}"
+
+    actual_removed_coords = sorted([(rr, rc) for rr, rc, _ in removed_stones])
+    if actual_removed_coords != expected_captured:
+        return False, {}, (
+            f"相手番着手による打ち上げ石不整合（ルール計算: {len(expected_captured)}個, "
+            f"実検出: {len(actual_removed_coords)}個）"
+        )
+
+    return True, {
+        "row": r_opp,
+        "col": c_opp,
+        "color": opp_color,
+        "captured": expected_captured,
+        "captured_count": len(expected_captured),
+        "next_board": expected_next_board,
+    }, ""
+
+
+def _apply_no_capture_ambiguous_stones(
+    manager: "GameLoopManager",
+    added_stones: List[Tuple[int, int, int]],
+    turn_color: int,
+) -> bool:
+    """
+    打ち上げがない（removed_stones が空）場合に、増加した石へ順次仮手順番号を振り、
+    AMBIGUOUS 属性付きで基準盤面を更新する。
+    """
+    if not added_stones:
+        return False
+
+    opp_color = 2 if turn_color == 1 else 1
+    turn_stones = sorted([(r, c, col) for (r, c, col) in added_stones if col == turn_color])
+    opp_stones = sorted([(r, c, col) for (r, c, col) in added_stones if col == opp_color])
+
+    ordered_moves: List[Tuple[int, int, int]] = []
+    idx_t, idx_o = 0, 0
+    expected = turn_color
+    while idx_t < len(turn_stones) or idx_o < len(opp_stones):
+        if expected == turn_color and idx_t < len(turn_stones):
+            ordered_moves.append(turn_stones[idx_t])
+            idx_t += 1
+            expected = opp_color
+        elif expected == opp_color and idx_o < len(opp_stones):
+            ordered_moves.append(opp_stones[idx_o])
+            idx_o += 1
+            expected = turn_color
+        elif idx_t < len(turn_stones):
+            ordered_moves.append(turn_stones[idx_t])
+            idx_t += 1
+        else:
+            ordered_moves.append(opp_stones[idx_o])
+            idx_o += 1
+
+    for r, c, col in ordered_moves:
+        if manager.current_board_state[r][c] == 0:
+            manager._commit_single_move(r, c, col, ambiguous=True)
+
+    return True
+# --- ここまで追加 ---
+
+
 def evaluate_and_validate_move(
     prev_board: List[List[int]],
     curr_board: List[List[int]],
@@ -425,10 +511,11 @@ class GameLoopManager(QObject):
         for mv in planned_moves:
             self._commit_single_move(mv["row"], mv["col"], mv["color"], ambiguous=False)
 
+    # --- ここから改変: process_board_matrix ---
     def process_board_matrix(self, board_matrix: List[List[int]]):
         """
-        19x19 盤面マトリックスを受け取り、論理矛盾がないか検証したうえで
-        基準盤面を即時更新・着手確定する。
+        19x19 盤面マトリックスを受け取り、論理整合性・打ち上げ有無・AMBIGUOUS条件を評価して
+        基準盤面を更新・着手確定する。整合性を保てない場合は中途再開トリガへ通知する。
         """
         if not self.is_running or board_matrix is None:
             print(f"[Debug GLM] 早期リターン: is_running={self.is_running}, board_matrix={board_matrix is not None}")
@@ -452,59 +539,91 @@ class GameLoopManager(QObject):
             self._report_invalid_change("既存石の色反転", flipped_coords, [])
             return
 
-        if len(added_from_base) >= 3:
-            all_added_coords = [(r, c) for (r, c, _) in added_from_base]
-            self._report_invalid_change(f"同時増加石数={len(added_from_base)}（3手以上）", all_added_coords, [])
-            return
-
         turn_color = self._next_turn_color
         opp_color = 2 if turn_color == 1 else 1
 
         added_turn = [(r, c, col) for (r, c, col) in added_from_base if col == turn_color]
         added_opp = [(r, c, col) for (r, c, col) in added_from_base if col == opp_color]
         removed_turn = [(r, c, col) for (r, c, col) in removed_from_base if col == turn_color]
+        removed_opp = [(r, c, col) for (r, c, col) in removed_from_base if col == opp_color]
 
-        # 例外事象: 基準盤面が1手分遅れた間に「手番の石1個＋次の手番の石1個」が見えた場合
+        all_added_coords = [(r, c) for (r, c, _) in added_from_base]
+        all_removed_coords = [(r, c) for (r, c, _) in removed_from_base]
+
+        # 1. 通常の1手進行（手番の石1個増加、相手石増加なし、打ち上げ整合確認込み）
+        if len(added_turn) == 1 and len(added_opp) == 0 and len(removed_turn) == 0:
+            r, c, col = added_turn[0]
+            is_ok, info = validate_single_step(
+                self.current_board_state,
+                r,
+                c,
+                col,
+                removed_from_base,
+                expected_color=turn_color,
+                board_size=self.board_size,
+            )
+            if is_ok:
+                self._commit_single_move(r, c, col, ambiguous=False)
+                return
+
+            # 打ち上げがなく、1手ルールのみ外れる場合（石の打ち上げなし＋Ambiguous処理へ）
+            if len(removed_from_base) == 0:
+                _apply_no_capture_ambiguous_stones(self, added_from_base, turn_color)
+                return
+
+            self._report_invalid_change(info.get("reason", "ルール不整合"), [(r, c)], all_removed_coords)
+            return
+
+        # 2. 2手連続進行（手番の石1個＋次の手番の石1個、自石消失なし）
         if len(added_turn) == 1 and len(added_opp) == 1 and len(removed_turn) == 0:
+            if len(removed_opp) == 0:
+                self._handle_two_step_rapid_change(added_turn, added_opp, removed_from_base)
+                return
             self._handle_two_step_rapid_change(added_turn, added_opp, removed_from_base)
             return
 
-        if len(added_opp) > 0 or len(removed_turn) > 0:
-            opp_coords = [(r, c) for (r, c, _) in added_opp]
-            rem_turn_coords = [(r, c) for (r, c, _) in removed_turn]
+        # 3. 次の次の手番（相手番）の石が1個だけ増え、次の手番の石は同数または減少している場合
+        if len(added_opp) == 1 and len(added_turn) == 0 and len(removed_opp) == 0:
+            ok_opp, opp_info, opp_reason = _validate_opp_step_with_turn_captures(
+                self.current_board_state,
+                added_opp[0],
+                turn_color=turn_color,
+                removed_stones=removed_turn,
+                board_size=self.board_size,
+            )
+            if ok_opp:
+                self._commit_single_move(
+                    opp_info["row"], opp_info["col"], opp_info["color"], ambiguous=False
+                )
+                return
+
+            if len(removed_from_base) == 0:
+                _apply_no_capture_ambiguous_stones(self, added_from_base, turn_color)
+                return
+
             self._report_invalid_change(
-                f"turn={turn_color}, opp={opp_color}, added_opp={len(added_opp)}, removed_turn={len(removed_turn)}",
-                opp_coords,
-                rem_turn_coords,
+                f"相手番増加・自石減少の不整合 ({opp_reason})",
+                all_added_coords,
+                all_removed_coords,
             )
             return
 
-        if len(added_turn) >= 2:
-            turn_coords = [(r, c) for (r, c, _) in added_turn]
-            self._report_invalid_change(f"added_turn_multi={len(added_turn)}", turn_coords, [])
+        # 4. 石の打ち上げが無い複数石増加（打ち上げ石0個）は仮番号＋AMBIGUOUS属性で処理
+        if len(removed_from_base) == 0 and len(added_from_base) >= 2:
+            _apply_no_capture_ambiguous_stones(self, added_from_base, turn_color)
             return
 
-        if len(added_turn) == 0:
-            rem_opp_coords = [(r, c) for (r, c, col) in removed_from_base if col == opp_color]
-            print(f"[Debug GLM] 次手番の増加なし変化を破棄 (removed_opp={rem_opp_coords})")
+        # 5. 上記以外（打ち上げを伴う3手以上・取り返し・コウ等、論理整合性を確定できないケース）
+        if len(added_from_base) == 0 and len(removed_from_base) > 0:
+            print(f"[Debug GLM] 次手番の増加なし変化を破棄 (removed_opp={[(r, c) for r, c, _ in removed_opp]})")
             return
 
-        r, c, col = added_turn[0]
-        is_ok, info = validate_single_step(
-            self.current_board_state,
-            r,
-            c,
-            col,
-            removed_from_base,
-            expected_color=turn_color,
-            board_size=self.board_size,
+        self._report_invalid_change(
+            f"整合性確定不可: turn={turn_color}, added={len(added_from_base)}, removed={len(removed_from_base)}",
+            all_added_coords,
+            all_removed_coords,
         )
-        if not is_ok:
-            rem_coords = [(rr, rc) for (rr, rc, _) in removed_from_base]
-            self._report_invalid_change(info.get("reason", "ルール不整合"), [(r, c)], rem_coords)
-            return
-
-        self._commit_single_move(r, c, col, ambiguous=False)
+    # --- ここまで改変: process_board_matrix ---
 
     def process_frame(self, frame_bgr, corners):
         if not self.is_running or not self.inference_engine or frame_bgr is None:
@@ -529,4 +648,3 @@ class GameLoopManager(QObject):
         self.move_history.clear()
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
-        

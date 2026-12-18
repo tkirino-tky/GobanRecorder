@@ -17,7 +17,7 @@ class DebugConfig:
     # 🎛 不正判定時の直前フレーム・現在フレーム・361交点パッチ一覧保存を制御するフラグ
     # - False: D:\_Down への保存を行いません
     # - True: D:\_Down への診断画像保存を有効にします
-    SAVE_INVALID_DEBUG = True
+    SAVE_INVALID_DEBUG = False
 
     # 🎛 合格画像（CNNへ渡るフレームおよび同時受信プレビューJPG）のセッション別保存を制御するフラグ
     # - False: D:\_Down\GobanRecorder_Accepted への保存を行いません

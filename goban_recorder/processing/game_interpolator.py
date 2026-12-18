@@ -105,4 +105,3 @@ class BoardInterpolator:
         # （※実際には、囲碁のルールに基づく気・アゲハマ計算、打ち欠き・打って返しを生む候補手生成ロジックが入ります）
         
         return None
-    
