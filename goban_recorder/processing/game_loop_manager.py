@@ -375,6 +375,7 @@ class GameLoopManager(QObject):
         self.white_captures: int = 0
         self.move_history: List[Dict[str, Any]] = []
         self.is_running = False
+        self.last_invalid_context: Optional[Dict[str, Any]] = None
 
     @property
     def next_turn_color(self) -> int:
@@ -454,6 +455,7 @@ class GameLoopManager(QObject):
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
+        self.last_invalid_context = None
         self.turn_updated.emit(self._next_turn_color)
 
     def start_loop(self):
@@ -476,9 +478,22 @@ class GameLoopManager(QObject):
         return [dict(rec) for rec in self.move_history if rec.get("ambiguous") is True]
 
     def _report_invalid_change(
-        self, reason: str, added_coords: List[Tuple[int, int]], removed_coords: List[Tuple[int, int]]
+        self,
+        reason: str,
+        added_coords: List[Tuple[int, int]],
+        removed_coords: List[Tuple[int, int]],
+        curr_board: Optional[List[List[int]]] = None,
     ):
         """論理矛盾・不正な盤面変化を検知した際に基準盤面を保持したままログ出力と通知を送出する。"""
+        self.last_invalid_context = {
+            "reason": reason,
+            "turn_color": self._next_turn_color,
+            "move_count": len(self.move_history),
+            "added_coords": list(added_coords),
+            "removed_coords": list(removed_coords),
+            "prev_board": [row[:] for row in self.current_board_state],
+            "curr_board": [row[:] for row in curr_board] if curr_board is not None else None,
+        }
         print(
             f"[Debug GLM] ⚠️ 論理矛盾・不正な石変化を検知: {reason} "
             f"added_coords={added_coords}, removed_coords={removed_coords}"
@@ -536,7 +551,7 @@ class GameLoopManager(QObject):
 
         if flipped_from_base:
             flipped_coords = [(r, c) for (r, c, _, _) in flipped_from_base]
-            self._report_invalid_change("既存石の色反転", flipped_coords, [])
+            self._report_invalid_change("既存石の色反転", flipped_coords, [], curr_board=clean_matrix)
             return
 
         turn_color = self._next_turn_color
@@ -571,7 +586,12 @@ class GameLoopManager(QObject):
                 _apply_no_capture_ambiguous_stones(self, added_from_base, turn_color)
                 return
 
-            self._report_invalid_change(info.get("reason", "ルール不整合"), [(r, c)], all_removed_coords)
+            self._report_invalid_change(
+                info.get("reason", "ルール不整合"),
+                [(r, c)],
+                all_removed_coords,
+                curr_board=clean_matrix,
+            )
             return
 
         # 2. 2手連続進行（手番の石1個＋次の手番の石1個、自石消失なし）
@@ -605,6 +625,7 @@ class GameLoopManager(QObject):
                 f"相手番増加・自石減少の不整合 ({opp_reason})",
                 all_added_coords,
                 all_removed_coords,
+                curr_board=clean_matrix,
             )
             return
 
@@ -622,6 +643,7 @@ class GameLoopManager(QObject):
             f"整合性確定不可: turn={turn_color}, added={len(added_from_base)}, removed={len(removed_from_base)}",
             all_added_coords,
             all_removed_coords,
+            curr_board=clean_matrix,
         )
     # --- ここまで改変: process_board_matrix ---
 
@@ -646,5 +668,7 @@ class GameLoopManager(QObject):
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
+        self.last_invalid_context = None
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
+        

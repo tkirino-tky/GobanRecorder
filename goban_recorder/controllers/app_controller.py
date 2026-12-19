@@ -4,6 +4,8 @@
       途中連番SGF保存、および終局時SGF出力を行うメインコントローラー
 """
 
+from datetime import datetime
+import json
 from pathlib import Path
 from typing import List, Optional
 from PySide6.QtCore import QObject, Slot
@@ -43,6 +45,7 @@ class AppController(QObject):
         self.game_loop_manager.state_changed.connect(self._handle_state_changed)
         self.game_loop_manager.warning_triggered.connect(self._handle_warning)
         self.game_loop_manager.move_confirmed.connect(self._handle_move_confirmed)
+        self.game_loop_manager.invalid_move_detected.connect(self._handle_invalid_move_detected)
 
         self.initial_analyzer = InitialStateAnalyzer()
         self.sgf_writer = SgfWriter()
@@ -56,6 +59,12 @@ class AppController(QObject):
         self.initial_board_snapshot: Optional[List[List[int]]] = None
         self.first_move_turn_decided = False
 
+        # ルール不適合・矛盾フレームの選択的保存設定
+        self.invalid_save_enabled = True
+        self.invalid_save_max_per_session = 200
+        self.invalid_save_count = 0
+        self.invalid_session_dir: Optional[Path] = None
+
     def _reset_resume_state(self, is_resumed: bool = False, initial_board: Optional[List[List[int]]] = None):
         """中途再開関連の状態をまとめて初期化する。"""
         self.is_resumed_game = is_resumed
@@ -67,6 +76,8 @@ class AppController(QObject):
         self.last_corners = None
         self.is_recording = False
         self.latest_frame = None
+        self.invalid_save_count = 0
+        self.invalid_session_dir = None
         self._reset_resume_state(is_resumed=False, initial_board=None)
         self.camera_service.set_source_and_start(camera_source)
 
@@ -191,6 +202,51 @@ class AppController(QObject):
         if hasattr(self.main_window, "update_game_status"):
             self.main_window.update_game_status(move_num, next_color, b_caps, w_caps)
 
+    @Slot(str, list, list)
+    def _handle_invalid_move_detected(self, reason: str, added_coords, removed_coords):
+        if not self.invalid_save_enabled:
+            return
+        if self.invalid_save_count >= self.invalid_save_max_per_session:
+            return
+
+        try:
+            import cv2
+
+            if self.invalid_session_dir is None:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                base_dir = Path(r"D:\_Down") / "GobanRecorder_Invalid"
+                self.invalid_session_dir = base_dir / f"session_{stamp}"
+                self.invalid_session_dir.mkdir(parents=True, exist_ok=True)
+
+            self.invalid_save_count += 1
+            idx = self.invalid_save_count
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            prefix = f"inv_{idx:03d}_{ts}"
+
+            frame_saved = False
+            if self.latest_frame is not None and getattr(self.latest_frame, "size", 0) > 0:
+                img_path = self.invalid_session_dir / f"{prefix}.png"
+                frame_saved = bool(cv2.imwrite(str(img_path), self.latest_frame))
+
+            ctx = getattr(self.game_loop_manager, "last_invalid_context", None) or {}
+            meta = {
+                "index": idx,
+                "timestamp": ts,
+                "frame_count": self.frame_count,
+                "frame_saved": frame_saved,
+                "reason": reason,
+                "added_coords": added_coords,
+                "removed_coords": removed_coords,
+                "context": ctx,
+            }
+            meta_path = self.invalid_session_dir / f"{prefix}.json"
+            meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            print(f"[AppController] ⚠️ 不適切画像セット保存エラー: {e}")
+
     def build_sgf_content(self, result: Optional[str] = None) -> str:
         """現在の盤面・着手履歴・対局設定からSGF文字列を生成する。"""
         init_board = (
@@ -242,6 +298,8 @@ class AppController(QObject):
         """新規対局に向けてコントローラーの状態を初期化する。"""
         self.is_recording = False
         self.last_corners = None
+        self.invalid_save_count = 0
+        self.invalid_session_dir = None
         self._reset_resume_state(is_resumed=False, initial_board=None)
         if self.game_loop_manager:
             self.game_loop_manager.stop_loop()
