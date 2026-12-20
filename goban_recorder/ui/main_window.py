@@ -6,7 +6,8 @@ r"""
       プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移・
       第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
       STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆FIFOリングバッファ推論・
-      ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版）
+      ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版・
+      QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版）
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ import time
 import urllib.request
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, Slot, QTimer, Signal
+from PySide6.QtCore import Qt, Slot, QTimer, Signal, QSettings, QStandardPaths
 from PySide6.QtGui import QImage, QPixmap, QAction
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -36,6 +37,10 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QInputDialog,
     QMessageBox,
+    QDialog,
+    QDialogButtonBox,
+    QCheckBox,
+    QSpinBox,
 )
 
 from goban_recorder.ui.board_widget import BoardWidget
@@ -43,6 +48,7 @@ from goban_recorder.ui.game_model import GameTree, GameSettings, StartMode
 from goban_recorder.network.receiver_server import ReceiverServerManager
 from goban_recorder.models.game_state import GameState, BoardCoordinateStyle
 from goban_recorder.processing.fifo_frame_buffer import FifoFrameRingBuffer
+from goban_recorder.export.sgf_writer import save_gap_diff_json
 from goban_recorder.config import DebugConfig
 
 
@@ -51,6 +57,9 @@ class MainWindow(QMainWindow):
     _inference_ready = Signal(int, object, int, int)
     # ワーカースレッドで取得した右下プレビュー画像を UI メインスレッドへ安全に届けるシグナル
     _preview_ready = Signal(bytes)
+
+    SETTINGS_ORG = "GobanRecorder"
+    SETTINGS_APP = "GobanRecorder"
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -68,6 +77,14 @@ class MainWindow(QMainWindow):
         self._initial_board_for_sgf = None
         self._closing = False
 
+        # セッション内セグメント・差分JSON・圧縮JPG管理用（表示・保存連番は1始まり）
+        self._segment_seq: int = 0
+        self._gap_seq: int = 0
+        self._last_saved_segment_name: str | None = None
+        self._last_saved_segment_board: list[list[int]] | None = None
+        self._last_saved_segment_last_color: str | None = None
+        self._last_snapshot_saved_move: int = -1
+
         # 対局経過時計（第一手確定で開始・全体通し計測）
         self._game_start_monotonic: float | None = None
         self._elapsed_seconds: int = 0
@@ -75,8 +92,8 @@ class MainWindow(QMainWindow):
         self.elapsed_timer.setInterval(1000)
         self.elapsed_timer.timeout.connect(self._on_elapsed_timer_tick)
 
-        # 静かな中途再開切替（テスト用50手到達トリガ / 論理矛盾発生時即座切替）
-        self._auto_resume_test_move_limit: int | None = 50
+        # 静かな中途再開切替（テスト用トリガは既定で無効 / 論理矛盾発生時即座切替）
+        self._auto_resume_test_move_limit: int | None = None
         self._segment_auto_switch_done_for_move: int = -1
         self._consecutive_invalid_count: int = 0
         self._max_consecutive_invalid_before_resume: int = 1
@@ -110,7 +127,7 @@ class MainWindow(QMainWindow):
         self._inference_ready.connect(self._apply_inference_result_on_ui)
         self._preview_ready.connect(self._update_preview_pixmap)
 
-        # 🌐 GobanViewer（Android端末）のIPアドレス保持用
+        # GobanViewer（Android端末）のIPアドレス保持用
         self.viewer_ip = None
 
         self._init_menu_bar()
@@ -131,6 +148,145 @@ class MainWindow(QMainWindow):
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    # --------------------------------------------------------------------------
+    # QSettings による保存先・スナップショット設定管理
+    # --------------------------------------------------------------------------
+    def _default_dirs(self) -> tuple[Path, Path]:
+        docs = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation))
+        appdata = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+        return appdata / "Sessions", docs / "GobanRecorder"
+
+    def _load_recorder_settings(self) -> dict:
+        default_session, default_final = self._default_dirs()
+        qs = QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
+        session_root = Path(str(qs.value("session_root_dir", str(default_session)) or default_session))
+        final_sgf_dir = Path(str(qs.value("final_sgf_dir", str(default_final)) or default_final))
+        snapshot_enabled = qs.value("snapshot_enabled", True, type=bool)
+        snapshot_interval = max(1, qs.value("snapshot_interval", 10, type=int))
+        snapshot_quality = min(95, max(30, qs.value("snapshot_jpeg_quality", 68, type=int)))
+        return {
+            "session_root_dir": session_root,
+            "final_sgf_dir": final_sgf_dir,
+            "snapshot_enabled": snapshot_enabled,
+            "snapshot_interval": snapshot_interval,
+            "snapshot_jpeg_quality": snapshot_quality,
+        }
+
+    def _pick_dir_into_lineedit(self, line_edit: QLineEdit, title: str):
+        selected = QFileDialog.getExistingDirectory(self, title, line_edit.text())
+        if selected:
+            line_edit.setText(selected)
+
+    def _open_storage_settings_dialog(self):
+        cfg = self._load_recorder_settings()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("保存先フォルダ設定")
+        layout = QFormLayout(dlg)
+
+        edit_session = QLineEdit(str(cfg["session_root_dir"]), dlg)
+        btn_session = QPushButton("参照...", dlg)
+        btn_session.clicked.connect(
+            lambda: self._pick_dir_into_lineedit(edit_session, "セッション・証拠データ保存先")
+        )
+        row_session = QHBoxLayout()
+        row_session.addWidget(edit_session)
+        row_session.addWidget(btn_session)
+
+        edit_final = QLineEdit(str(cfg["final_sgf_dir"]), dlg)
+        btn_final = QPushButton("参照...", dlg)
+        btn_final.clicked.connect(
+            lambda: self._pick_dir_into_lineedit(edit_final, "完成SGF保存先")
+        )
+        row_final = QHBoxLayout()
+        row_final.addWidget(edit_final)
+        row_final.addWidget(btn_final)
+
+        layout.addRow("セッション保存ルート:", row_session)
+        layout.addRow("完成SGF保存先:", row_final)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dlg,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addRow(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            qs = QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
+            qs.setValue("session_root_dir", edit_session.text().strip())
+            qs.setValue("final_sgf_dir", edit_final.text().strip())
+
+    def _open_snapshot_settings_dialog(self):
+        cfg = self._load_recorder_settings()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("スナップショット保存設定")
+        layout = QFormLayout(dlg)
+
+        chk_enabled = QCheckBox("一定手数ごとの圧縮JPGを保存する", dlg)
+        chk_enabled.setChecked(bool(cfg["snapshot_enabled"]))
+
+        spin_interval = QSpinBox(dlg)
+        spin_interval.setRange(1, 100)
+        spin_interval.setValue(int(cfg["snapshot_interval"]))
+
+        spin_quality = QSpinBox(dlg)
+        spin_quality.setRange(30, 95)
+        spin_quality.setValue(int(cfg["snapshot_jpeg_quality"]))
+
+        layout.addRow(chk_enabled)
+        layout.addRow("保存間隔（手数）:", spin_interval)
+        layout.addRow("JPEG品質:", spin_quality)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dlg,
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addRow(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            qs = QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
+            qs.setValue("snapshot_enabled", chk_enabled.isChecked())
+            qs.setValue("snapshot_interval", spin_interval.value())
+            qs.setValue("snapshot_jpeg_quality", spin_quality.value())
+
+    def _current_segment_index_1based(self, after_save: bool = False) -> int:
+        """1始まりのセグメント番号を返す（保存前は現在区間、保存後は保存済み区間）。"""
+        return max(1, self._segment_seq if after_save else self._segment_seq + 1)
+
+    def _save_periodic_snapshot_jpg(
+        self,
+        move_count: int,
+        tag: str = "move",
+        force: bool = False,
+        segment_index: int | None = None,
+    ):
+        cfg = self._load_recorder_settings()
+        if not cfg["snapshot_enabled"] and not force:
+            return
+        if move_count < 1 and not force:
+            return
+        session_dir = getattr(self.controller, "session_dir", None)
+        if session_dir is None or not self._latest_png_bytes:
+            return
+        try:
+            nparr = np.frombuffer(self._latest_png_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None:
+                return
+            seg_idx = segment_index if segment_index is not None else self._current_segment_index_1based()
+            move_num = max(1, int(move_count))
+            out_path = Path(session_dir) / f"seg{seg_idx:02d}_{tag}_{move_num:04d}.jpg"
+            cv2.imwrite(
+                str(out_path),
+                img,
+                [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg["snapshot_jpeg_quality"])],
+            )
+        except Exception as e:
+            print(f"[Snapshot] ⚠️ 圧縮JPG保存エラー: {e}")
 
     # --------------------------------------------------------------------------
     # 状態アクセスの独立ヘルパー群（FIFOリングバッファと排他制御）
@@ -234,30 +390,44 @@ class MainWindow(QMainWindow):
             self.label_elapsed_time.setText(f"経過時間: {self._format_elapsed_hms(self._elapsed_seconds)}")
 
     # --------------------------------------------------------------------------
-    # 静かな中途再開切替（自動連番SGF保存 ＋ 現在盤面からの中途再開初期化）
+    # 静かな中途再開切替（自動連番SGF保存 ＋ 差分JSON記録 ＋ 現在盤面からの中途再開初期化）
     # --------------------------------------------------------------------------
     def _save_current_segment_silently(self) -> Path | None:
         """ダイアログを出さずに、現在までの棋譜を連番SGF（seg_XX.sgf）へ保存する。"""
         try:
+            glm = getattr(getattr(self, "controller", None), "game_loop_manager", None)
+            last_board = (
+                [r[:] for r in glm.current_board_state]
+                if glm is not None and glm.current_board_state is not None
+                else [r[:] for r in self.board_widget.board_state]
+            )
+            last_color = None
+            if glm is not None and glm.move_history:
+                last_mv = glm.move_history[-1]
+                last_color = "B" if last_mv.get("color") in (1, "B") else "W"
+
             if self.controller and hasattr(self.controller, "save_segment_sgf"):
                 saved_path = self.controller.save_segment_sgf()
-                print(f"[AutoResume] 💾 区間棋譜を自動保存しました: {saved_path}")
-                return saved_path
+            else:
+                from goban_recorder.export.sgf_writer import SgfWriter
+                writer = SgfWriter()
+                board_data = (
+                    self._initial_board_for_sgf
+                    if self._initial_board_for_sgf is not None
+                    else self.board_widget.board_state
+                )
+                sgf_str = writer.generate_sgf_string(
+                    board_layout=board_data,
+                    komi=self.komi_spinbox.value(),
+                    black_player=self.input_black_name.text(),
+                    white_player=self.input_white_name.text(),
+                )
+                saved_path = writer.save_next_segment_sgf(sgf_str)
 
-            from goban_recorder.export.sgf_writer import SgfWriter
-            writer = SgfWriter()
-            board_data = (
-                self._initial_board_for_sgf
-                if self._initial_board_for_sgf is not None
-                else self.board_widget.board_state
-            )
-            sgf_str = writer.generate_sgf_string(
-                board_layout=board_data,
-                komi=self.komi_spinbox.value(),
-                black_player=self.input_black_name.text(),
-                white_player=self.input_white_name.text(),
-            )
-            saved_path = writer.save_next_segment_sgf(sgf_str)
+            self._segment_seq += 1
+            self._last_saved_segment_name = saved_path.name
+            self._last_saved_segment_board = last_board
+            self._last_saved_segment_last_color = last_color
             print(f"[AutoResume] 💾 区間棋譜を自動保存しました: {saved_path}")
             return saved_path
         except Exception as e:
@@ -269,7 +439,21 @@ class MainWindow(QMainWindow):
         対局者への通知やダイアログを出さず内部で静かに処理を進め、
         現在盤面をベースにした中途再開対局（次の初手色で手番確定）へ切り替える。
         """
-        self._save_current_segment_silently()
+        move_hint = 0
+        glm = getattr(getattr(self, "controller", None), "game_loop_manager", None)
+        if glm is not None:
+            move_hint = len(glm.move_history)
+
+        outgoing_seg_idx = self._current_segment_index_1based(after_save=False)
+        self._save_periodic_snapshot_jpg(
+            move_hint,
+            tag="before_gap",
+            force=True,
+            segment_index=outgoing_seg_idx,
+        )
+
+        prev_seg_path = self._save_current_segment_silently()
+        saved_seg_idx = self._current_segment_index_1based(after_save=True)
 
         board_copy = [row[:] for row in base_board_matrix]
         self._initial_board_for_sgf = [row[:] for row in board_copy]
@@ -299,6 +483,44 @@ class MainWindow(QMainWindow):
             self.board_widget.board_state = board_copy
             self.board_widget.update()
 
+        session_dir = getattr(self.controller, "session_dir", None)
+        if session_dir is not None and self._last_saved_segment_board is not None:
+            self._gap_seq += 1
+            added, removed = [], []
+            for r in range(19):
+                for c in range(19):
+                    prev_v = self._last_saved_segment_board[r][c]
+                    curr_v = board_copy[r][c]
+                    if prev_v == 0 and curr_v != 0:
+                        added.append([r, c, curr_v])
+                    elif prev_v != 0 and curr_v == 0:
+                        removed.append([r, c, prev_v])
+            expected_next = (
+                "W" if self._last_saved_segment_last_color == "B"
+                else ("B" if self._last_saved_segment_last_color == "W" else None)
+            )
+            next_seg_name = f"seg_{saved_seg_idx + 1:02d}.sgf"
+            save_gap_diff_json(
+                session_dir=Path(session_dir),
+                gap_index=self._gap_seq,
+                prev_segment=prev_seg_path.name if prev_seg_path else (self._last_saved_segment_name or ""),
+                next_segment=next_seg_name,
+                reason=reason,
+                prev_last_color=expected_next,
+                next_first_color=None,
+                prev_board=self._last_saved_segment_board,
+                next_board=board_copy,
+                added_coords=added,
+                removed_coords=removed,
+            )
+
+        incoming_seg_idx = self._current_segment_index_1based(after_save=False)
+        self._save_periodic_snapshot_jpg(
+            1,
+            tag="after_gap",
+            force=True,
+            segment_index=incoming_seg_idx,
+        )
         print(f"[AutoResume] 🔄 内部で静かに中途再開対局へ切り替えました（理由: {reason}）。次手番は初手で決定します。")
 
     def _start_accepted_session_dir(self):
@@ -588,6 +810,16 @@ class MainWindow(QMainWindow):
         act_coord_kgs.triggered.connect(lambda: self._set_coordinate_style(BoardCoordinateStyle.KGS))
         view_menu.addAction(act_coord_kgs)
 
+        settings_menu = menu_bar.addMenu("設定(&O)")
+
+        act_storage_cfg = QAction("保存先フォルダ設定(&D)...", self)
+        act_storage_cfg.triggered.connect(self._open_storage_settings_dialog)
+        settings_menu.addAction(act_storage_cfg)
+
+        act_snapshot_cfg = QAction("スナップショット保存設定(&S)...", self)
+        act_snapshot_cfg.triggered.connect(self._open_snapshot_settings_dialog)
+        settings_menu.addAction(act_snapshot_cfg)
+
         about_menu = menu_bar.addMenu("About(&A)")
 
         act_about = QAction("GobanRecorder について(&A)", self)
@@ -602,6 +834,12 @@ class MainWindow(QMainWindow):
         self._is_resumed_mode = False
         self._first_move_decided = False
         self._initial_board_for_sgf = None
+        self._segment_seq = 0
+        self._gap_seq = 0
+        self._last_saved_segment_name = None
+        self._last_saved_segment_board = None
+        self._last_saved_segment_last_color = None
+        self._last_snapshot_saved_move = -1
         self._segment_auto_switch_done_for_move = -1
         self._consecutive_invalid_count = 0
         self._latest_detected_matrix = None
@@ -696,7 +934,9 @@ class MainWindow(QMainWindow):
         else:
             sgf_result = ""
 
-        default_name = f"game_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sgf"
+        cfg = self._load_recorder_settings()
+        cfg["final_sgf_dir"].mkdir(parents=True, exist_ok=True)
+        default_name = str(cfg["final_sgf_dir"] / f"game_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sgf")
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "SGFファイルの保存先を指定",
@@ -1027,12 +1267,23 @@ class MainWindow(QMainWindow):
             self._is_initial_loaded = False
             self._is_resumed_mode = False
             self._first_move_decided = False
+            self._segment_seq = 0
+            self._gap_seq = 0
+            self._last_saved_segment_name = None
+            self._last_saved_segment_board = None
+            self._last_saved_segment_last_color = None
+            self._last_snapshot_saved_move = -1
             self._segment_auto_switch_done_for_move = -1
             self._consecutive_invalid_count = 0
             self._latest_detected_matrix = None
             self._last_invalid_sig = None
             self._reset_frame_and_worker_state()
             self._start_accepted_session_dir()
+
+            cfg = self._load_recorder_settings()
+            if self.controller and hasattr(self.controller, "start_game_session"):
+                self.controller.start_game_session(cfg["session_root_dir"])
+
             self._ensure_infer_worker_started()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
@@ -1189,6 +1440,17 @@ class MainWindow(QMainWindow):
             turn_str = "-"
         self.label_turn_info.setText(f"手数: {move_count}手目  |  次手番: {turn_str}")
         self.label_captures.setText(f"アゲ石: 黒: {black_captures}個 | 白: {white_captures}個")
+
+        cfg = self._load_recorder_settings()
+        interval = int(cfg["snapshot_interval"])
+        if (
+            cfg["snapshot_enabled"]
+            and move_count > 0
+            and move_count % interval == 0
+            and self._last_snapshot_saved_move != move_count
+        ):
+            self._last_snapshot_saved_move = move_count
+            self._save_periodic_snapshot_jpg(move_count, tag="move")
 
         if (
             self._auto_resume_test_move_limit is not None

@@ -2,6 +2,7 @@
 ファイル名: goban_recorder/controllers/app_controller.py
 説明: 初期石配置の確定とGameLoopManagerへの基準盤面引き渡し、着手確定時のUI反映、
       途中連番SGF保存、および終局時SGF出力を行うメインコントローラー
+      （対局別セッションフォルダ管理・セグメント保存先連携を追加）
 """
 
 from datetime import datetime
@@ -54,6 +55,9 @@ class AppController(QObject):
         self.is_recording = False
         self.latest_frame = None
 
+        # 対局別セッションフォルダ（中間SGF・差分JSON・圧縮JPGを同居保存）
+        self.session_dir: Optional[Path] = None
+
         # 中途再開（途中配石からの開始）管理用
         self.is_resumed_game = False
         self.initial_board_snapshot: Optional[List[List[int]]] = None
@@ -64,6 +68,21 @@ class AppController(QObject):
         self.invalid_save_max_per_session = 200
         self.invalid_save_count = 0
         self.invalid_session_dir: Optional[Path] = None
+
+    def start_game_session(self, session_root_dir: Path) -> Path:
+        """対局ごとのセッションフォルダを作成して返す。"""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        root = Path(session_root_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        seq = 1
+        while True:
+            candidate = root / f"{stamp}_game{seq:02d}"
+            if not candidate.exists():
+                candidate.mkdir(parents=True, exist_ok=True)
+                self.session_dir = candidate
+                print(f"[AppController] 📁 セッションフォルダを作成しました: {self.session_dir}")
+                return candidate
+            seq += 1
 
     def _reset_resume_state(self, is_resumed: bool = False, initial_board: Optional[List[List[int]]] = None):
         """中途再開関連の状態をまとめて初期化する。"""
@@ -285,9 +304,10 @@ class AppController(QObject):
         )
 
     def save_segment_sgf(self) -> Path:
-        """途中棋譜を決められたフォルダに seg_01.sgf, seg_02.sgf ... の連番で保存する。"""
+        """途中棋譜をセッションフォルダ（未作成時は既定segment_dir）に seg_01.sgf, seg_02.sgf ... の連番で保存する。"""
         sgf_text = self.build_sgf_content(result=None)
-        return self.sgf_writer.save_next_segment_sgf(sgf_text)
+        target_dir = self.session_dir if self.session_dir is not None else self.sgf_writer.segment_dir
+        return self.sgf_writer.save_next_segment_sgf(sgf_text, target_dir=target_dir)
 
     def save_final_sgf(self, file_path: str | Path, result: Optional[str] = None) -> Path:
         """終局時の最終SGFファイルをユーザーが指定したパスへ保存する。"""
@@ -298,6 +318,7 @@ class AppController(QObject):
         """新規対局に向けてコントローラーの状態を初期化する。"""
         self.is_recording = False
         self.last_corners = None
+        self.session_dir = None
         self.invalid_save_count = 0
         self.invalid_session_dir = None
         self._reset_resume_state(is_resumed=False, initial_board=None)

@@ -2,7 +2,7 @@
 ファイル名: goban_recorder/processing/game_loop_manager.py
 説明: 確定済み基準盤面との比較、手番・囲碁ルール（打ち上げ）検証、
       および論理矛盾チェックによる即時基準盤面更新を行うメインループ管理
-      （手番 next_turn_color を本クラスで集中管理・明示確定）
+      （手番 next_turn_color を本クラスで集中管理・明示確定、盤端違反の1〜2フレーム保留追加）
 """
 
 import logging
@@ -377,6 +377,10 @@ class GameLoopManager(QObject):
         self.is_running = False
         self.last_invalid_context: Optional[Dict[str, Any]] = None
 
+        # 盤端（上端・下端・左右端）違反の指先干渉見逃し対策用保留カウンタ
+        self._edge_hold_count: int = 0
+        self._edge_hold_sig: Optional[Tuple[Tuple, Tuple]] = None
+
     @property
     def next_turn_color(self) -> int:
         """現在の次手番（1: 黒, 2: 白）を返す。"""
@@ -398,10 +402,47 @@ class GameLoopManager(QObject):
 
     def _clear_pending(self):
         """後方互換用の無害なクリア処理（pending 廃止済み）。"""
+        self._edge_hold_count = 0
+        self._edge_hold_sig = None
         return
+
+    def _should_hold_edge_invalid(
+        self,
+        added_coords: List[Tuple[int, int]],
+        removed_coords: List[Tuple[int, int]],
+        max_hold: int = 2,
+    ) -> bool:
+        """盤端（0 または board_size-1）に絡む違反を最大 max_hold フレーム保留する。"""
+        coords = list(added_coords) + list(removed_coords)
+        is_edge = any(
+            r in (0, self.board_size - 1) or c in (0, self.board_size - 1)
+            for r, c in coords
+        )
+        if not is_edge:
+            self._edge_hold_count = 0
+            self._edge_hold_sig = None
+            return False
+
+        sig = (tuple(sorted(added_coords)), tuple(sorted(removed_coords)))
+        if sig == self._edge_hold_sig:
+            self._edge_hold_count += 1
+        else:
+            self._edge_hold_sig = sig
+            self._edge_hold_count = 1
+
+        if self._edge_hold_count <= max_hold:
+            print(f"[GameLoopManager] ⏳ 盤端違反を保留中 ({self._edge_hold_count}/{max_hold}): {coords}")
+            return True
+
+        self._edge_hold_count = 0
+        self._edge_hold_sig = None
+        return False
 
     def _commit_single_move(self, r: int, c: int, color: int, ambiguous: bool = False):
         """1手分の着手を基準盤面へ即座に反映し、着手番号を付与して記録し、次の手番を設定する。"""
+        self._edge_hold_count = 0
+        self._edge_hold_sig = None
+
         is_valid, expected_captured, expected_next_board, _ = simulate_move_and_captures(
             self.current_board_state, r, c, color, self.board_size
         )
@@ -456,6 +497,8 @@ class GameLoopManager(QObject):
         self.white_captures = 0
         self.move_history.clear()
         self.last_invalid_context = None
+        self._edge_hold_count = 0
+        self._edge_hold_sig = None
         self.turn_updated.emit(self._next_turn_color)
 
     def start_loop(self):
@@ -485,6 +528,9 @@ class GameLoopManager(QObject):
         curr_board: Optional[List[List[int]]] = None,
     ):
         """論理矛盾・不正な盤面変化を検知した際に基準盤面を保持したままログ出力と通知を送出する。"""
+        if self._should_hold_edge_invalid(added_coords, removed_coords, max_hold=2):
+            return
+
         self.last_invalid_context = {
             "reason": reason,
             "turn_color": self._next_turn_color,
@@ -669,6 +715,8 @@ class GameLoopManager(QObject):
         self.white_captures = 0
         self.move_history.clear()
         self.last_invalid_context = None
+        self._edge_hold_count = 0
+        self._edge_hold_sig = None
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
         

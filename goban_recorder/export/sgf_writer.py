@@ -2,11 +2,46 @@
 ファイル名: goban_recorder/export/sgf_writer.py
 説明: 盤面の初期配置・着手履歴・終局結果からSGF文字列を生成し、
       連番の途中保存およびユーザー指定パスの最終SGF保存を行う。
+      （セッション別差分JSON出力 save_gap_diff_json を追加）
 """
 
+import json
 from pathlib import Path
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+
+
+def save_gap_diff_json(
+    session_dir: Path,
+    gap_index: int,
+    prev_segment: str,
+    next_segment: str,
+    reason: str,
+    prev_last_color: Optional[str],
+    next_first_color: Optional[str],
+    prev_board: Optional[list],
+    next_board: Optional[list],
+    added_coords: list,
+    removed_coords: list,
+) -> Path:
+    """確定棋譜終端と再開棋譜始端の境界手番・差分をセッションフォルダへ保存する。"""
+    session_dir = Path(session_dir)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    out_path = session_dir / f"gap_{gap_index:03d}.json"
+    payload = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "from_segment": prev_segment,
+        "to_segment": next_segment,
+        "reason": reason,
+        "expected_next_color_after_prev": prev_last_color,
+        "first_color_of_next_segment": next_first_color,
+        "added_coords": added_coords,
+        "removed_coords": removed_coords,
+        "prev_board": prev_board,
+        "next_board": next_board,
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_path
 
 
 class SgfWriter:
