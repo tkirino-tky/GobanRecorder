@@ -7,7 +7,8 @@ r"""
       第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
       STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆FIFOリングバッファ推論・
       ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版・
-      QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版）
+      QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版・
+      スナップショットJPG保存の非同期化＆Ready受信連動WAIT/STARTボタン遷移対応版）
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -71,6 +72,7 @@ class MainWindow(QMainWindow):
         self.game_state = GameState()
 
         self._is_ready = False
+        self._remote_ready_received = False
         self._is_initial_loaded = False
         self._is_resumed_mode = False
         self._first_move_decided = False
@@ -148,6 +150,55 @@ class MainWindow(QMainWindow):
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    # --------------------------------------------------------------------------
+    # 開始/停止ボタン状態ヘルパー
+    # --------------------------------------------------------------------------
+    def _set_ready_button_wait_disabled(self):
+        """GobanViewer の Ready 待機中（無効・WAIT表示）。"""
+        self._remote_ready_received = False
+        self.btn_ready_stop.setText("WAIT")
+        self.btn_ready_stop.setEnabled(False)
+        self.btn_ready_stop.setToolTip("GobanViewer からの Ready 信号を待機中です...")
+        self.btn_ready_stop.setStyleSheet("""
+            QPushButton {
+                background-color: #465a52;
+                color: #b7cbc2;
+                font-size: 16px;
+                font-weight: bold;
+                border: 2px solid #354740;
+                border-radius: 6px;
+            }
+        """)
+
+    def _set_ready_button_start_enabled(self):
+        """Ready 受信後・停止後の開始可能状態（有効・START表示）。"""
+        self.btn_ready_stop.setText("START")
+        self.btn_ready_stop.setEnabled(True)
+        self.btn_ready_stop.setToolTip("GobanViewer 側の準備が完了しました！クリックして対局記録を開始できます")
+        self.btn_ready_stop.setStyleSheet("""
+            QPushButton {
+                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4CAF50, stop:1 #388E3C);
+                color: white;
+                font-size: 16px;
+                font-weight: bold;
+                border: 2px solid #2E7D32;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #66BB6A, stop:1 #43A047);
+            }
+            QPushButton:pressed {
+                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #388E3C, stop:1 #2E7D32);
+            }
+        """)
+
+    def _restore_ready_button_after_session_end(self):
+        """セッション終了/リセット時に Ready 受信状況へ応じて WAIT/START を復元する。"""
+        if self._remote_ready_received:
+            self._set_ready_button_start_enabled()
+        else:
+            self._set_ready_button_wait_disabled()
 
     # --------------------------------------------------------------------------
     # QSettings による保存先・スナップショット設定管理
@@ -270,23 +321,34 @@ class MainWindow(QMainWindow):
         if move_count < 1 and not force:
             return
         session_dir = getattr(self.controller, "session_dir", None)
-        if session_dir is None or not self._latest_png_bytes:
+        with self._worker_lock:
+            png_bytes = self._latest_png_bytes
+        if session_dir is None or not png_bytes or self._closing:
             return
-        try:
-            nparr = np.frombuffer(self._latest_png_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if img is None:
+
+        seg_idx = segment_index if segment_index is not None else self._current_segment_index_1based()
+        move_num = max(1, int(move_count))
+        quality = int(cfg["snapshot_jpeg_quality"])
+        out_path = Path(session_dir) / f"seg{seg_idx:02d}_{tag}_{move_num:04d}.jpg"
+
+        def _write_job(raw_png: bytes, dest: Path, jpg_quality: int):
+            if self._closing:
                 return
-            seg_idx = segment_index if segment_index is not None else self._current_segment_index_1based()
-            move_num = max(1, int(move_count))
-            out_path = Path(session_dir) / f"seg{seg_idx:02d}_{tag}_{move_num:04d}.jpg"
-            cv2.imwrite(
-                str(out_path),
-                img,
-                [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg["snapshot_jpeg_quality"])],
-            )
-        except Exception as e:
-            print(f"[Snapshot] ⚠️ 圧縮JPG保存エラー: {e}")
+            try:
+                nparr = np.frombuffer(raw_png, np.uint8)
+                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if img is None:
+                    return
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(
+                    str(dest),
+                    img,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), jpg_quality],
+                )
+            except Exception as e:
+                print(f"[Snapshot] ⚠️ 圧縮JPG保存エラー: {e}")
+
+        self._io_executor.submit(_write_job, bytes(png_bytes), out_path, quality)
 
     # --------------------------------------------------------------------------
     # 状態アクセスの独立ヘルパー群（FIFOリングバッファと排他制御）
@@ -852,23 +914,7 @@ class MainWindow(QMainWindow):
         self.input_black_name.setEnabled(True)
         self.input_white_name.setEnabled(True)
 
-        self.btn_ready_stop.setText("START")
-        self.btn_ready_stop.setStyleSheet("""
-            QPushButton {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4CAF50, stop:1 #388E3C);
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border: 2px solid #2E7D32;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #66BB6A, stop:1 #43A047);
-            }
-            QPushButton:pressed {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #388E3C, stop:1 #2E7D32);
-            }
-        """)
+        self._restore_ready_button_after_session_end()
 
         if self.controller and hasattr(self.controller, "reset_for_new_game"):
             self.controller.reset_for_new_game()
@@ -1063,24 +1109,9 @@ class MainWindow(QMainWindow):
 
         top_bar_layout.addStretch()
 
-        self.btn_ready_stop = QPushButton("START")
+        self.btn_ready_stop = QPushButton("WAIT")
         self.btn_ready_stop.setFixedSize(160, 45)
-        self.btn_ready_stop.setStyleSheet("""
-            QPushButton {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4CAF50, stop:1 #388E3C);
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border: 2px solid #2E7D32;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #66BB6A, stop:1 #43A047);
-            }
-            QPushButton:pressed {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #388E3C, stop:1 #2E7D32);
-            }
-        """)
+        self._set_ready_button_wait_disabled()
         self.btn_ready_stop.clicked.connect(self._on_ready_stop_clicked)
         top_bar_layout.addWidget(self.btn_ready_stop)
 
@@ -1207,22 +1238,13 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def _on_remote_ready_received(self, enabled: bool):
-        print("[UI] GobanViewerからの Ready 信号を検知しました。")
+        print(f"[UI] GobanViewerからの Ready 信号を検知しました (enabled={enabled})。")
+        self._remote_ready_received = bool(enabled)
         if not self._is_ready:
-            self.btn_ready_stop.setStyleSheet("""
-                QPushButton {
-                    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FF5722, stop:1 #E64A19);
-                    color: white;
-                    font-size: 16px;
-                    font-weight: bold;
-                    border: 2px solid #D84315;
-                    border-radius: 6px;
-                }
-                QPushButton:hover {
-                    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #FF7043, stop:1 #F4511E);
-                }
-            """)
-            self.btn_ready_stop.setToolTip("GobanViewer側の準備が完了しました！クリックして対局記録を開始できます")
+            if enabled:
+                self._set_ready_button_start_enabled()
+            else:
+                self._set_ready_button_wait_disabled()
 
     def _stop_recording_session(self):
         self._is_ready = False
@@ -1236,23 +1258,7 @@ class MainWindow(QMainWindow):
         self.input_black_name.setEnabled(True)
         self.input_white_name.setEnabled(True)
 
-        self.btn_ready_stop.setText("START")
-        self.btn_ready_stop.setStyleSheet("""
-            QPushButton {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4CAF50, stop:1 #388E3C);
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border: 2px solid #2E7D32;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #66BB6A, stop:1 #43A047);
-            }
-            QPushButton:pressed {
-                background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #388E3C, stop:1 #2E7D32);
-            }
-        """)
+        self._restore_ready_button_after_session_end()
 
         if self.controller and hasattr(self.controller, 'cleanup'):
             self.controller.cleanup()
@@ -1290,6 +1296,7 @@ class MainWindow(QMainWindow):
             self.input_white_name.setEnabled(False)
 
             self.btn_ready_stop.setText("Stop")
+            self.btn_ready_stop.setEnabled(True)
             self.btn_ready_stop.setStyleSheet("""
                 QPushButton {
                     background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #F44336, stop:1 #C62828);
