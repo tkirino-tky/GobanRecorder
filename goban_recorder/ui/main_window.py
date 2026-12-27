@@ -8,7 +8,8 @@ r"""
       STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆FIFOリングバッファ推論・
       ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版・
       QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版・
-      スナップショットJPG保存の非同期化＆Ready受信連動WAIT/STARTボタン遷移対応版）
+      スナップショットJPG保存の非同期化＆Ready受信連動WAIT/STARTボタン遷移対応版・
+      IP表示復帰＆右ペイン幅いっぱいPreview＆タブ時対局方式1行化対応版）
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QWidget,
     QStackedWidget,
+    QTabWidget,
     QGroupBox,
     QDoubleSpinBox,
     QSizePolicy,
@@ -62,10 +64,14 @@ class MainWindow(QMainWindow):
     SETTINGS_ORG = "GobanRecorder"
     SETTINGS_APP = "GobanRecorder"
 
+    # この高さ（px）以上ならタブを外して1画面表示、さらに縮めたときだけタブ表示へ切替
+    _FLAT_LAYOUT_HEIGHT_THRESHOLD = 580
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setWindowTitle("GobanRecorder - 碁盤対局自動記録")
-        self.resize(1200, 850)
+        self.setMinimumSize(740, 520)
+        self.resize(980, 680)
 
         self.controller = None
         self.game_tree = None
@@ -78,6 +84,8 @@ class MainWindow(QMainWindow):
         self._first_move_decided = False
         self._initial_board_for_sgf = None
         self._closing = False
+        self._is_flat_right_pane = None
+        self._mode_text_value = "自動判別待機中..."
 
         # セッション内セグメント・差分JSON・圧縮JPG管理用（表示・保存連番は1始まり）
         self._segment_seq: int = 0
@@ -150,6 +158,56 @@ class MainWindow(QMainWindow):
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
+
+    # --------------------------------------------------------------------------
+    # 右ペインの自動切替（高さに余裕があればタブなし1画面、さらに縮めたらタブ表示）
+    # --------------------------------------------------------------------------
+    def _set_mode_status_text(self, mode_text: str):
+        self._mode_text_value = mode_text
+        if hasattr(self, "label_mode_status"):
+            if self._is_flat_right_pane:
+                self.label_mode_status.setText(f"対局方式: {mode_text}")
+            else:
+                # タブ表示時は「対局方式」の重複プレフィックスを削って1行に収める
+                self.label_mode_status.setText(mode_text)
+
+    def _apply_right_pane_layout(self, force_flat: bool | None = None):
+        if not hasattr(self, "right_tabs"):
+            return
+        use_flat = (
+            (self.height() >= self._FLAT_LAYOUT_HEIGHT_THRESHOLD)
+            if force_flat is None
+            else bool(force_flat)
+        )
+        if use_flat == self._is_flat_right_pane:
+            return
+        self._is_flat_right_pane = use_flat
+
+        if use_flat:
+            self.right_tabs.hide()
+            self.flat_right_panel.show()
+            self.flat_top_layout.addWidget(self.mode_group_box)
+            self.flat_top_layout.addWidget(self.settings_group_box)
+            self.flat_top_layout.addWidget(self.status_group_box)
+            self.flat_preview_layout.addWidget(self.live_preview_label)
+        else:
+            self.flat_right_panel.hide()
+            self.right_tabs.show()
+            self.status_tab_top_layout.addWidget(self.status_group_box)
+            self.status_tab_preview_layout.addWidget(self.live_preview_label)
+            self.settings_tab_layout.insertWidget(0, self.mode_group_box)
+            self.settings_tab_layout.insertWidget(1, self.settings_group_box)
+
+        self._set_mode_status_text(self._mode_text_value)
+
+        if self._latest_jpeg_bytes:
+            QTimer.singleShot(0, lambda: self._update_preview_pixmap(self._latest_jpeg_bytes))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_right_pane_layout()
+        if self._latest_jpeg_bytes:
+            QTimer.singleShot(0, lambda: self._update_preview_pixmap(self._latest_jpeg_bytes))
 
     # --------------------------------------------------------------------------
     # 開始/停止ボタン状態ヘルパー
@@ -525,6 +583,9 @@ class MainWindow(QMainWindow):
         self._consecutive_invalid_count = 0
         self._segment_auto_switch_done_for_move = -1
 
+        if hasattr(self, "board_widget"):
+            self.board_widget.last_move = None
+
         resume_settings = GameSettings(
             start_mode=StartMode.RESUME,
             black_player=self.input_black_name.text(),
@@ -543,6 +604,7 @@ class MainWindow(QMainWindow):
             self.game_tree = GameTree(resume_settings, initial_board=board_copy)
             self.game_state.board = np.array(board_copy, dtype=int)
             self.board_widget.board_state = board_copy
+            self.board_widget.last_move = None
             self.board_widget.update()
 
         session_dir = getattr(self.controller, "session_dir", None)
@@ -925,10 +987,12 @@ class MainWindow(QMainWindow):
         self.board_widget.last_move = None
         self.board_widget.update()
 
-        self.label_mode_status.setText("対局方式: 自動判別待機中...")
+        self._set_mode_status_text("自動判別待機中...")
         self.label_turn_info.setText("手数: 0手目  |  次手番: -")
         self.label_captures.setText("アゲ石: 黒: 0個 | 白: 0個")
         self.view_stack.setCurrentIndex(0)
+        if hasattr(self, "right_tabs"):
+            self.right_tabs.setCurrentIndex(0)
         print("[UI] ✔ 新規対局にリセットしました。")
 
     def _on_menu_save_segment_sgf(self):
@@ -1061,16 +1125,35 @@ class MainWindow(QMainWindow):
             QGroupBox {
                 border: 2px solid #3d6b57;
                 border-radius: 6px;
-                margin-top: 10px;
+                margin-top: 8px;
                 font-weight: bold;
                 background-color: #233e33;
-                padding-top: 10px;
+                padding-top: 8px;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
                 padding: 0 5px;
                 color: #d1f7e2;
+            }
+            QTabWidget::pane {
+                border: 2px solid #3d6b57;
+                border-radius: 6px;
+                background-color: #233e33;
+            }
+            QTabBar::tab {
+                background-color: #1c3329;
+                color: #b7cbc2;
+                padding: 6px 14px;
+                border: 1px solid #3d6b57;
+                border-bottom: none;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+                font-weight: bold;
+            }
+            QTabBar::tab:selected {
+                background-color: #356350;
+                color: #ffffff;
             }
             QLineEdit, QDoubleSpinBox {
                 background-color: #1a2e25;
@@ -1096,21 +1179,22 @@ class MainWindow(QMainWindow):
         """)
 
         root_layout = QVBoxLayout(main_widget)
-        root_layout.setContentsMargins(12, 12, 12, 12)
-        root_layout.setSpacing(10)
+        root_layout.setContentsMargins(10, 10, 10, 10)
+        root_layout.setSpacing(8)
 
+        # 上部バー：左に PC IP アドレス表示、右に WAIT/START/Stop ボタン
         top_bar_layout = QHBoxLayout()
 
         local_ip = self._get_local_ip()
-        ip_display_text = f"💡 GobanViewer設定用アドレス: http://{local_ip}:8080"
+        ip_display_text = f"💡 GobanViewer: http://{local_ip}:8080"
         self.label_pc_ip = QLabel(ip_display_text)
-        self.label_pc_ip.setStyleSheet("font-size: 15px; font-weight: bold; color: #a3ffce; padding: 4px;")
+        self.label_pc_ip.setStyleSheet("font-size: 14px; font-weight: bold; color: #a3ffce; padding: 4px;")
+        self.label_pc_ip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.label_pc_ip.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         top_bar_layout.addWidget(self.label_pc_ip)
 
-        top_bar_layout.addStretch()
-
         self.btn_ready_stop = QPushButton("WAIT")
-        self.btn_ready_stop.setFixedSize(160, 45)
+        self.btn_ready_stop.setFixedSize(140, 42)
         self._set_ready_button_wait_disabled()
         self.btn_ready_stop.clicked.connect(self._on_ready_stop_clicked)
         top_bar_layout.addWidget(self.btn_ready_stop)
@@ -1118,101 +1202,125 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(top_bar_layout)
 
         content_layout = QHBoxLayout()
-        content_layout.setSpacing(15)
+        content_layout.setSpacing(10)
 
-        left_layout = QVBoxLayout()
-        left_layout.setContentsMargins(0, 0, 0, 0)
-
+        # 左ペイン：メイン表示（カメラ映像 / 碁盤）
         self.view_stack = QStackedWidget()
+        self.view_stack.setMinimumSize(320, 320)
         self.view_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.view_stack.setMinimumSize(600, 600)
 
         self.video_label = QLabel("GobanViewerからの接続待機中...")
         self.video_label.setStyleSheet(
-            "background-color: #11221b; color: #a0c2b2; font-size: 18px; border: 2px solid #3d6b57; border-radius: 6px;"
+            "background-color: #11221b; color: #a0c2b2; font-size: 16px; border: 2px solid #3d6b57; border-radius: 6px;"
         )
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.view_stack.addWidget(self.video_label)
 
         self.board_widget = BoardWidget()
+        self.board_widget.setMinimumSize(260, 260)
         self.board_widget.intersection_clicked.connect(self._on_board_clicked)
         self.view_stack.addWidget(self.board_widget)
 
         self.view_stack.setCurrentIndex(0)
-        left_layout.addWidget(self.view_stack)
+        content_layout.addWidget(self.view_stack, stretch=3)
 
-        content_layout.addLayout(left_layout, stretch=3)
-
-        right_container = QWidget()
-        right_container.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-        right_container.setFixedWidth(380)
-        right_layout = QVBoxLayout(right_container)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(8)
-
-        mode_group_box = QGroupBox("対局方式 (自動判別)")
-        mode_layout = QVBoxLayout(mode_group_box)
-        self.label_mode_status = QLabel("対局方式: 自動判別待機中...")
-        self.label_mode_status.setStyleSheet("font-size: 15px; font-weight: bold; color: #a3ffce; padding: 4px;")
+        # 共通ウィジェット群（通常はフラット表示、極端に高さが縮まったときだけタブ表示）
+        self.mode_group_box = QGroupBox("対局方式 (自動判別)")
+        mode_layout = QVBoxLayout(self.mode_group_box)
+        mode_layout.setContentsMargins(6, 4, 6, 4)
+        self.label_mode_status = QLabel("自動判別待機中...")
+        self.label_mode_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #a3ffce; padding: 2px;")
+        self.label_mode_status.setWordWrap(True)
         mode_layout.addWidget(self.label_mode_status)
-        right_layout.addWidget(mode_group_box)
 
-        settings_group_box = QGroupBox("対局設定")
-        settings_form = QFormLayout(settings_group_box)
-        settings_form.setContentsMargins(8, 8, 8, 8)
-
+        self.settings_group_box = QGroupBox("対局設定")
+        settings_form = QFormLayout(self.settings_group_box)
+        settings_form.setContentsMargins(8, 6, 8, 6)
+        settings_form.setVerticalSpacing(5)
         self.input_black_name = QLineEdit("黒番")
         self.input_white_name = QLineEdit("白番")
-
         self.komi_spinbox = QDoubleSpinBox()
         self.komi_spinbox.setRange(-10.0, 20.0)
         self.komi_spinbox.setSingleStep(0.5)
         self.komi_spinbox.setValue(6.5)
         self.komi_spinbox.setDecimals(1)
-        self.komi_spinbox.setMinimumWidth(80)
-
+        self.komi_spinbox.setMinimumWidth(100)
         settings_form.addRow("黒番プレイヤー:", self.input_black_name)
         settings_form.addRow("白番プレイヤー:", self.input_white_name)
         settings_form.addRow("コミ:", self.komi_spinbox)
 
-        right_layout.addWidget(settings_group_box)
-
-        status_group_box = QGroupBox("対局ステータス")
-        status_layout = QVBoxLayout(status_group_box)
-        status_layout.setContentsMargins(8, 8, 8, 8)
-        status_layout.setSpacing(6)
-
+        self.status_group_box = QGroupBox("対局ステータス")
+        status_layout = QVBoxLayout(self.status_group_box)
+        status_layout.setContentsMargins(8, 6, 8, 6)
+        status_layout.setSpacing(4)
         self.label_turn_info = QLabel("手数: 0手目  |  次手番: -")
-        self.label_turn_info.setStyleSheet("font-size: 16px; font-weight: bold; color: #ffd54f; padding: 3px;")
-
+        self.label_turn_info.setStyleSheet("font-size: 14px; font-weight: bold; color: #ffd54f; padding: 2px;")
+        self.label_turn_info.setWordWrap(True)
         self.label_captures = QLabel("アゲ石: 黒: 0個 | 白: 0個")
         self.label_captures.setStyleSheet("font-size: 13px; padding: 2px;")
-
         self.label_elapsed_time = QLabel("経過時間: 00:00:00")
         self.label_elapsed_time.setStyleSheet("font-size: 13px; padding: 2px;")
-
         status_layout.addWidget(self.label_turn_info)
         status_layout.addWidget(self.label_captures)
         status_layout.addWidget(self.label_elapsed_time)
 
-        right_layout.addWidget(status_group_box)
-
-        live_layout = QVBoxLayout()
-        live_layout.setContentsMargins(0, 0, 0, 0)
-
+        # Preview は右ペイン幅いっぱい＋余白を埋める高さで拡大
         self.live_preview_label = QLabel("映像待機中...")
-        self.live_preview_label.setFixedSize(364, 364)
+        self.live_preview_label.setMinimumSize(140, 140)
+        self.live_preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.live_preview_label.setStyleSheet(
-            "background-color: #11221b; color: #a0c2b2; font-size: 14px; border: 2px solid #3d6b57; border-radius: 6px;"
+            "background-color: #11221b; color: #a0c2b2; font-size: 13px; border: 2px solid #3d6b57; border-radius: 6px;"
         )
         self.live_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        live_layout.addWidget(self.live_preview_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        right_layout.addLayout(live_layout)
-        right_layout.addStretch()
+        # 右ペインコンテナ
+        right_wrapper = QWidget()
+        right_wrapper.setMinimumWidth(250)
+        right_wrapper.setMaximumWidth(380)
+        right_wrapper.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        right_wrapper_layout = QVBoxLayout(right_wrapper)
+        right_wrapper_layout.setContentsMargins(0, 0, 0, 0)
+        right_wrapper_layout.setSpacing(0)
 
-        content_layout.addWidget(right_container, stretch=1)
+        # 1. フラット表示（通常時：タブなし）
+        self.flat_right_panel = QWidget()
+        flat_layout = QVBoxLayout(self.flat_right_panel)
+        flat_layout.setContentsMargins(0, 0, 0, 0)
+        flat_layout.setSpacing(8)
+        self.flat_top_layout = QVBoxLayout()
+        self.flat_top_layout.setSpacing(8)
+        flat_layout.addLayout(self.flat_top_layout, stretch=0)
+        self.flat_preview_layout = QVBoxLayout()
+        self.flat_preview_layout.setContentsMargins(0, 0, 0, 0)
+        flat_layout.addLayout(self.flat_preview_layout, stretch=1)
+        right_wrapper_layout.addWidget(self.flat_right_panel)
+
+        # 2. タブ表示（高さが極端に縮まったとき）
+        self.right_tabs = QTabWidget()
+        status_tab = QWidget()
+        status_tab_layout = QVBoxLayout(status_tab)
+        status_tab_layout.setContentsMargins(8, 8, 8, 8)
+        status_tab_layout.setSpacing(6)
+        self.status_tab_top_layout = QVBoxLayout()
+        status_tab_layout.addLayout(self.status_tab_top_layout, stretch=0)
+        self.status_tab_preview_layout = QVBoxLayout()
+        status_tab_layout.addLayout(self.status_tab_preview_layout, stretch=1)
+        self.right_tabs.addTab(status_tab, "状態・映像")
+
+        settings_tab = QWidget()
+        self.settings_tab_layout = QVBoxLayout(settings_tab)
+        self.settings_tab_layout.setContentsMargins(8, 8, 8, 8)
+        self.settings_tab_layout.setSpacing(6)
+        self.settings_tab_layout.addStretch(1)
+        self.right_tabs.addTab(settings_tab, "対局設定")
+        right_wrapper_layout.addWidget(self.right_tabs)
+
+        content_layout.addWidget(right_wrapper, stretch=1)
         root_layout.addLayout(content_layout)
+
+        # 初期サイズに合わせてフラット／タブを決定
+        self._apply_right_pane_layout()
 
     def set_controller(self, controller):
         self.controller = controller
@@ -1489,6 +1597,8 @@ class MainWindow(QMainWindow):
             return
         pixmap = QPixmap.fromImage(q_img)
         target_size = self.live_preview_label.size()
+        if target_size.width() <= 0 or target_size.height() <= 0:
+            return
         scaled_pixmap = pixmap.scaled(
             target_size,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
@@ -1665,16 +1775,16 @@ class MainWindow(QMainWindow):
 
                 if is_handicap:
                     mode_text = f"置き碁 ({black_stone_count}子)"
-                    self.label_mode_status.setText(f"対局方式: {mode_text}")
+                    self._set_mode_status_text(mode_text)
                     self.komi_spinbox.setValue(0.0)
                     print(f"[UI] 🌟 置き碁を自動検知しました（黒石: {black_stone_count}個）。コミを0.0に設定しました。")
                 elif is_resume:
                     mode_text = "対局中途再開 (Resume)"
-                    self.label_mode_status.setText(f"対局方式: {mode_text}")
+                    self._set_mode_status_text(mode_text)
                     print("[UI] 🌟 対局中途再開を自動検知しました。")
                 else:
                     mode_text = "互先 (Even Game)"
-                    self.label_mode_status.setText(f"対局方式: {mode_text}")
+                    self._set_mode_status_text(mode_text)
                     print("[UI] 🌟 互先（Even）として初期化します。")
 
                 self.switch_to_board_view()

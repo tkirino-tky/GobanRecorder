@@ -1,8 +1,8 @@
 """
 ファイル名: goban_recorder/processing/game_loop_manager.py
 説明: 確定済み基準盤面との比較、手番（next_turn_color）最優先の1手検証、
-      および囲碁ルール（打ち上げ）整合チェックによる基準盤面更新を行うメインループ管理
-      （上下辺に絡む不整合のみ最大2フレーム保留、左右端は除外）
+      Resume時アンカー（確定石の絶対保持）と後続着手の分離、
+      欠損石（missing_stones）の隔離・復元照合を行うメインループ管理
 """
 
 import logging
@@ -158,11 +158,14 @@ def evaluate_and_validate_move(
     curr_board: List[List[int]],
     expected_color: int,
     board_size: int = 19,
+    missing_stones: Optional[Dict[Tuple[int, int], int]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     手番（expected_color）を最上位条件として、prev_board -> curr_board が
     正常な1手進行であるかを検証する。
+    missing_stones に登録された座標への復元は新規着手として認めない。
     """
+    missing = missing_stones or {}
     added_stones, removed_stones, changed_color_stones = compute_board_diff(
         prev_board, curr_board, board_size
     )
@@ -170,12 +173,23 @@ def evaluate_and_validate_move(
     if not added_stones and not removed_stones and not changed_color_stones:
         return "NO_CHANGE", {}
 
+    restored_coords: List[Tuple[int, int]] = []
+    effective_added: List[Tuple[int, int, int]] = []
+    for r, c, col in added_stones:
+        if missing.get((r, c)) == col:
+            restored_coords.append((r, c))
+        else:
+            effective_added.append((r, c, col))
+
     if changed_color_stones:
         return "INVALID", {"reason": "既存石の色反転を検知しました。"}
 
+    if not effective_added and not removed_stones and restored_coords:
+        return "RESTORED_ONLY", {"restored_coords": restored_coords}
+
     opp_color = 2 if expected_color == 1 else 1
-    added_turn = [(r, c, col) for (r, c, col) in added_stones if col == expected_color]
-    added_opp = [(r, c, col) for (r, c, col) in added_stones if col == opp_color]
+    added_turn = [(r, c, col) for (r, c, col) in effective_added if col == expected_color]
+    added_opp = [(r, c, col) for (r, c, col) in effective_added if col == opp_color]
 
     if len(added_opp) > 0:
         return "INVALID", {"reason": f"手番外（相手番）の石増加を検知しました: {added_opp}"}
@@ -186,6 +200,11 @@ def evaluate_and_validate_move(
         }
 
     r, c, color = added_turn[0]
+    if (r, c) in missing:
+        return "INVALID", {
+            "reason": f"欠損隔離中の座標 ({r}, {c}) に対する新規着手を拒否しました。"
+        }
+
     is_ok, info = validate_single_step(
         prev_board,
         r,
@@ -202,7 +221,8 @@ def evaluate_and_validate_move(
         "row": r,
         "col": c,
         "color": color,
-        "added_stones": added_stones,
+        "added_stones": effective_added,
+        "restored_coords": restored_coords,
         "captured": info["captured"],
         "removed_stones": removed_stones,
         "captured_count": info["captured_count"],
@@ -215,7 +235,9 @@ def evaluate_and_validate_move(
 class GameLoopManager(QObject):
     """
     対局ループ中の手番（next_turn_color）と確定済み基準盤面を単一箇所で管理するクラス。
-    原則: 次の手番の石が必ず1個だけ増え、その捕獲作用が盤面と整合すること。
+    原則:
+      1. Resume時の確定石（anchor_board）は絶対保持し、論理盤面からむやみに消さない。
+      2. 次の手番の石が必ず1個だけ増え、その捕獲作用が盤面と整合すること。
     """
     state_changed = Signal(str)
     warning_triggered = Signal(str)
@@ -234,10 +256,13 @@ class GameLoopManager(QObject):
         self.current_state = "IDLE"
 
         self.current_board_state = [[0 for _ in range(board_size)] for _ in range(board_size)]
+        self.resume_anchor_board: Optional[List[List[int]]] = None
+        self.missing_stones: Dict[Tuple[int, int], int] = {}
         self._next_turn_color: int = 1
         self.black_captures: int = 0
         self.white_captures: int = 0
         self.move_history: List[Dict[str, Any]] = []
+        self.last_confirmed_move: Optional[Tuple[int, int, str, int]] = None
         self.is_running = False
         self.last_invalid_context: Optional[Dict[str, Any]] = None
 
@@ -248,6 +273,19 @@ class GameLoopManager(QObject):
     def next_turn_color(self) -> int:
         """現在の次手番（1: 黒, 2: 白）を返す。"""
         return self._next_turn_color
+
+    def set_resume_anchor(self, anchor_board: List[List[int]]):
+        """Resume時に確定済みSGFから復元した石を絶対保持アンカーとして設定する。"""
+        self.resume_anchor_board = [row[:] for row in anchor_board]
+        for r in range(self.board_size):
+            for c in range(self.board_size):
+                if self.resume_anchor_board[r][c] != 0:
+                    self.current_board_state[r][c] = self.resume_anchor_board[r][c]
+                    self.missing_stones.pop((r, c), None)
+
+    def clear_resume_anchor(self):
+        """アンカー固定を解除する。"""
+        self.resume_anchor_board = None
 
     def _set_turn_internal(self, turn_color: int, reason: str = ""):
         if turn_color not in (1, 2):
@@ -264,7 +302,6 @@ class GameLoopManager(QObject):
         self._set_turn_internal(turn_color, reason=reason)
 
     def _clear_pending(self):
-        """後方互換用のクリア処理。"""
         self._edge_hold_count = 0
         self._edge_hold_sig = None
 
@@ -274,12 +311,8 @@ class GameLoopManager(QObject):
         removed_coords: List[Tuple[int, int]],
         max_hold: int = 2,
     ) -> bool:
-        """上下辺（r == 0 または board_size - 1）に絡む不整合のみ最大 max_hold フレーム保留する。"""
         coords = list(added_coords) + list(removed_coords)
-        is_vertical_edge = any(
-            r in (0, self.board_size - 1)
-            for r, _ in coords
-        )
+        is_vertical_edge = any(r in (0, self.board_size - 1) for r, _ in coords)
         if not is_vertical_edge:
             self._edge_hold_count = 0
             self._edge_hold_sig = None
@@ -308,7 +341,6 @@ class GameLoopManager(QObject):
         expected_captured: List[Tuple[int, int]],
         next_board: List[List[int]],
     ):
-        """検証済みの1手を基準盤面へ反映し、アゲハマ加算と手番交代を行う。"""
         self._edge_hold_count = 0
         self._edge_hold_sig = None
 
@@ -318,12 +350,18 @@ class GameLoopManager(QObject):
         else:
             self.white_captures += cap_count
 
+        for cap_coord in expected_captured:
+            self.missing_stones.pop(cap_coord, None)
+            if self.resume_anchor_board is not None:
+                self.resume_anchor_board[cap_coord[0]][cap_coord[1]] = 0
+
         self.current_board_state = [row[:] for row in next_board]
         explicit_next_turn = 2 if color == 1 else 1
         self._set_turn_internal(explicit_next_turn, reason=f"着手確定 ({r},{c}) color={color}")
 
         move_num = len(self.move_history) + 1
         color_char = "B" if color == 1 else "W"
+        self.last_confirmed_move = (r, c, color_char, move_num)
 
         record = {
             "row": r,
@@ -344,10 +382,13 @@ class GameLoopManager(QObject):
     def initialize_board(self, initial_board: List[List[int]], next_turn_color: int = 1):
         """初期設定完了時に確定済み基準盤面と次手番をセットする。"""
         self.current_board_state = [row[:] for row in initial_board]
+        self.resume_anchor_board = [row[:] for row in initial_board]
+        self.missing_stones.clear()
         self._next_turn_color = next_turn_color if next_turn_color in (1, 2) else 1
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
+        self.last_confirmed_move = None
         self.last_invalid_context = None
         self._edge_hold_count = 0
         self._edge_hold_sig = None
@@ -369,7 +410,6 @@ class GameLoopManager(QObject):
         print("[GameLoopManager] Game Loop が停止しました。")
 
     def get_ambiguous_moves(self) -> List[Dict[str, Any]]:
-        """後方互換のため残す（通常1手進行では空リスト）。"""
         return [dict(rec) for rec in self.move_history if rec.get("ambiguous") is True]
 
     def _report_invalid_change(
@@ -379,7 +419,6 @@ class GameLoopManager(QObject):
         removed_coords: List[Tuple[int, int]],
         curr_board: Optional[List[List[int]]] = None,
     ):
-        """手番・捕獲整合を満たさない変化を検知した際、基準盤面と手番を保持したまま通知する。"""
         if self._should_hold_edge_invalid(added_coords, removed_coords, max_hold=2):
             return
 
@@ -389,19 +428,20 @@ class GameLoopManager(QObject):
             "move_count": len(self.move_history),
             "added_coords": list(added_coords),
             "removed_coords": list(removed_coords),
+            "missing_stones": dict(self.missing_stones),
             "prev_board": [row[:] for row in self.current_board_state],
             "curr_board": [row[:] for row in curr_board] if curr_board is not None else None,
         }
         print(
             f"[Debug GLM] ⚠️ 手番/ルール不整合 (turn={self._next_turn_color}): {reason} "
-            f"added_coords={added_coords}, removed_coords={removed_coords}"
+            f"added_coords={added_coords}, removed_coords={removed_coords}, missing={list(self.missing_stones.keys())}"
         )
         self.invalid_move_detected.emit(reason, added_coords, removed_coords)
 
     def process_board_matrix(self, board_matrix: List[List[int]]):
         """
-        19x19 盤面マトリックスを受け取り、次の手番（turn_color）の石が1個だけ増え、
-        囲碁ルール上の打ち上げと整合する正常な1手進行のみを確定する。
+        19x19 盤面マトリックスを受け取り、確定石（anchor/基準）を保持したまま、
+        問題発生以降に増えた着手の妥当性を検証する。
         """
         if not self.is_running or board_matrix is None:
             return
@@ -411,15 +451,40 @@ class GameLoopManager(QObject):
             for row in board_matrix
         ]
 
+        # 1. 欠損隔離中の座標に同色の石が戻ったら「復旧」として解除（新規着手にはしない）
+        restored_now: List[Tuple[int, int]] = []
+        for (mr, mc), m_color in list(self.missing_stones.items()):
+            if clean_matrix[mr][mc] == m_color:
+                self.missing_stones.pop((mr, mc), None)
+                restored_now.append((mr, mc))
+        if restored_now:
+            print(f"[GameLoopManager] ♻️ 欠損石の復旧を検知（新規着手扱いにしません）: {restored_now}")
+
+        # 2. Resumeアンカー（確定石）が観測で消えていても、論理照合上は残す
+        effective_matrix = [row[:] for row in clean_matrix]
+        if self.resume_anchor_board is not None:
+            for r in range(self.board_size):
+                for c in range(self.board_size):
+                    anchor_val = self.resume_anchor_board[r][c]
+                    if anchor_val != 0 and effective_matrix[r][c] == 0:
+                        effective_matrix[r][c] = anchor_val
+                        if self.current_board_state[r][c] == anchor_val:
+                            self.missing_stones[(r, c)] = anchor_val
+
+        for (mr, mc), m_color in self.missing_stones.items():
+            if effective_matrix[mr][mc] == 0:
+                effective_matrix[mr][mc] = m_color
+
         turn_color = self._next_turn_color
         status, info = evaluate_and_validate_move(
             self.current_board_state,
-            clean_matrix,
+            effective_matrix,
             expected_color=turn_color,
             board_size=self.board_size,
+            missing_stones=self.missing_stones,
         )
 
-        if status == "NO_CHANGE":
+        if status in ("NO_CHANGE", "RESTORED_ONLY"):
             return
 
         if status == "NORMAL":
@@ -433,8 +498,18 @@ class GameLoopManager(QObject):
             return
 
         added_from_base, removed_from_base, _ = compute_board_diff(
-            self.current_board_state, clean_matrix, self.board_size
+            self.current_board_state, effective_matrix, self.board_size
         )
+
+        if not added_from_base and removed_from_base and not info.get("reason", "").startswith("手番外"):
+            for rr, rc, r_color in removed_from_base:
+                self.missing_stones[(rr, rc)] = r_color
+            print(
+                f"[GameLoopManager] 🚧 理由のない石欠損を隔離（基準盤面は維持）: "
+                f"{[(rr, rc, r_color) for rr, rc, r_color in removed_from_base]}"
+            )
+            return
+
         self._report_invalid_change(
             reason=info.get("reason", "整合性不適合"),
             added_coords=[(r, c) for r, c, _ in added_from_base],
@@ -459,10 +534,13 @@ class GameLoopManager(QObject):
         self.current_state = "IDLE"
         self.is_running = False
         self.current_board_state = [[0 for _ in range(self.board_size)] for _ in range(self.board_size)]
+        self.resume_anchor_board = None
+        self.missing_stones.clear()
         self._next_turn_color = 1
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
+        self.last_confirmed_move = None
         self.last_invalid_context = None
         self._edge_hold_count = 0
         self._edge_hold_sig = None
