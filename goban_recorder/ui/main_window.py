@@ -5,9 +5,9 @@ r"""
       合格画像（CNNへ渡るフレーム）のセッション別保存（D:/_Down\GobanRecorder_Accepted）・
       プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移・
       第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
-      STOP押下時の終了理由登録およびSGF保存後終了・非同期ポーリング＆FIFOリングバッファ推論・
-      ワーカースレッドからの右下プレビュー安全更新・処理時間計測ログ対応版・
-      QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版・
+      STOP押下時の確認ダイアログ・終了理由登録およびSGF保存後終了・START/STOP逆送対応・
+      非同期ポーリング＆FIFOリングバッファ推論・ワーカースレッドからの右下プレビュー安全更新・
+      処理時間計測ログ対応版・QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版・
       スナップショットJPG保存の非同期化＆Ready受信連動WAIT/STARTボタン遷移対応版・
       IP表示復帰＆右ペイン幅いっぱいPreview＆タブ時対局方式1行化対応版）
 """
@@ -1339,6 +1339,33 @@ class MainWindow(QMainWindow):
             except Exception:
                 return "127.0.0.1"
 
+    def _send_command_to_viewer(self, command: str):
+        """Ready 受信時に保持した GobanViewer IP へ /command を非同期 POST する。"""
+        target_ip = self.viewer_ip
+        if not target_ip:
+            print(f"[Cmd] ⚠️ viewer_ip 未取得のため {command} をスキップしました。")
+            return
+        url = f"http://{target_ip}:8080/command"
+
+        def _post():
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=command.encode("utf-8"),
+                    headers={"Content-Type": "text/plain; charset=utf-8"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    _ = resp.read()
+                print(f"[Cmd] -> {url} ({command})")
+            except Exception as e:
+                print(f"[Cmd] ⚠️ {command} 送信失敗 ({url}): {e}")
+
+        try:
+            self._io_executor.submit(_post)
+        except RuntimeError:
+            print(f"[Cmd] ⚠️ executor 停止済みのため {command} をスキップしました。")
+
     @Slot(str)
     def _on_viewer_ip_captured(self, ip_str: str):
         self.viewer_ip = ip_str
@@ -1429,6 +1456,7 @@ class MainWindow(QMainWindow):
             self.game_tree = GameTree(game_settings)
 
             self.snapshot_timer.start()
+            self._send_command_to_viewer("START")
             print("[UI] ✔ スタートしました。初期盤面の自動設定フェーズを開始します。")
 
         else:
@@ -1437,8 +1465,25 @@ class MainWindow(QMainWindow):
             self.snapshot_timer.stop()
             self.elapsed_timer.stop()
 
-            finished = self._run_finish_dialog_and_save(close_app_after_save=True)
-            if not finished:
+            reply = QMessageBox.question(
+                self,
+                "記録停止の確認",
+                "本当に記録を停止し、GobanViewer へ STOP を送信しますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                if self._is_ready and was_snapshot_active:
+                    self.snapshot_timer.start()
+                if self._is_ready and was_elapsed_active:
+                    self.elapsed_timer.start()
+                return
+
+            finished = self._run_finish_dialog_and_save(close_app_after_save=False)
+            if finished:
+                self._send_command_to_viewer("STOP")
+                self.close()
+            else:
                 if self._is_ready and was_snapshot_active:
                     self.snapshot_timer.start()
                 if self._is_ready and was_elapsed_active:
@@ -1840,23 +1885,26 @@ class MainWindow(QMainWindow):
                     game_loop_manager = getattr(self.controller, 'game_loop_manager', None)
 
                 if game_loop_manager and self._is_resumed_mode and not self._first_move_decided:
-                    base = game_loop_manager.current_board_state
-                    added_stones = []
-                    for r_idx in range(19):
-                        for c_idx in range(19):
-                            if base[r_idx][c_idx] == 0 and current_matrix[r_idx][c_idx] in (1, 2):
-                                added_stones.append((r_idx, c_idx, current_matrix[r_idx][c_idx]))
-                    if len(added_stones) == 1:
-                        _, _, first_col = added_stones[0]
-                        self._first_move_decided = True
-                        self.start_elapsed_clock_if_needed()
-                        if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'sync_resumed_first_move_turn'):
-                            self.controller.sync_resumed_first_move_turn(first_col)
-                        else:
-                            next_col = 2 if first_col == 1 else 1
-                            game_loop_manager.set_next_turn_color(next_col, reason="中途再開 初手確定")
-                        first_label = "黒番 (●)" if first_col == 1 else "白番 (○)"
-                        print(f"[Bridge] ✔ 中途再開の最初の手番を {first_label} に確定しました。")
+                    if not getattr(game_loop_manager, "is_running", False):
+                        base = game_loop_manager.current_board_state
+                        added_stones = []
+                        for r_idx in range(19):
+                            for c_idx in range(19):
+                                if base[r_idx][c_idx] == 0 and current_matrix[r_idx][c_idx] in (1, 2):
+                                    added_stones.append((r_idx, c_idx, current_matrix[r_idx][c_idx]))
+                        if len(added_stones) == 1:
+                            _, _, first_col = added_stones[0]
+                            self._first_move_decided = True
+                            self.start_elapsed_clock_if_needed()
+                            if hasattr(self, 'controller') and self.controller and hasattr(self.controller, 'sync_resumed_first_move_turn'):
+                                self.controller.sync_resumed_first_move_turn(first_col)
+                            else:
+                                next_col = 2 if first_col == 1 else 1
+                                game_loop_manager.set_next_turn_color(next_col, reason="中途再開 初手確定")
+                            next_label = "白番 (○)" if first_col == 1 else "黒番 (●)"
+                            self.label_turn_info.setText(f"手数: 1手目  |  次手番: {next_label}")
+                            first_label = "黒番 (●)" if first_col == 1 else "白番 (○)"
+                            print(f"[Bridge] ✔ 中途再開の最初の手番を {first_label} に確定しました。")
 
                 is_running = getattr(game_loop_manager, 'is_running', None)
                 print(

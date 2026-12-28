@@ -1,6 +1,7 @@
 """
 ファイル名: goban_recorder/processing/game_loop_manager.py
 説明: 確定済み基準盤面との比較、手番（next_turn_color）最優先の1手検証、
+      2手増加時の順序検証（A->B / B->A）、
       Resume時アンカー（確定石の絶対保持）と後続着手の分離、
       欠損石（missing_stones）の隔離・復元照合を行うメインループ管理
 """
@@ -153,6 +154,68 @@ def validate_single_step(
     }
 
 
+def _try_resolve_two_moves(
+    base_board: List[List[int]],
+    effective_added: List[Tuple[int, int, int]],
+    removed_stones: List[Tuple[int, int, int]],
+    expected_color: int,
+    board_size: int = 19,
+    missing_stones: Optional[Dict[Tuple[int, int], int]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    2個増加時に (A, B) / (B, A) の両順で手番・ルール整合を検証する。
+    石取り(removed_stones)が絡む場合は、2手合計の打ち上げ石と一致する順のみ採用する。
+    """
+    if len(effective_added) != 2:
+        return None
+
+    missing = missing_stones or {}
+    a, b = effective_added[0], effective_added[1]
+    actual_removed = sorted([(rr, rc) for rr, rc, _ in removed_stones])
+    opp = 2 if expected_color == 1 else 1
+
+    for first, second in ((a, b), (b, a)):
+        r1, c1, col1 = first
+        r2, c2, col2 = second
+        if (r1, c1) in missing or (r2, c2) in missing:
+            continue
+        if col1 != expected_color or col2 != opp:
+            continue
+
+        ok1, cap1, board1, _ = simulate_move_and_captures(base_board, r1, c1, col1, board_size)
+        if not ok1:
+            continue
+
+        ok2, cap2, board2, _ = simulate_move_and_captures(board1, r2, c2, col2, board_size)
+        if not ok2:
+            continue
+
+        combined_caps = sorted(set(cap1) | set(cap2))
+        if actual_removed != combined_caps:
+            continue
+
+        return [
+            {
+                "row": r1,
+                "col": c1,
+                "color": col1,
+                "captured": cap1,
+                "captured_count": len(cap1),
+                "next_board": board1,
+            },
+            {
+                "row": r2,
+                "col": c2,
+                "color": col2,
+                "captured": cap2,
+                "captured_count": len(cap2),
+                "next_board": board2,
+            },
+        ]
+
+    return None
+
+
 def evaluate_and_validate_move(
     prev_board: List[List[int]],
     curr_board: List[List[int]],
@@ -162,7 +225,7 @@ def evaluate_and_validate_move(
 ) -> Tuple[str, Dict[str, Any]]:
     """
     手番（expected_color）を最上位条件として、prev_board -> curr_board が
-    正常な1手進行であるかを検証する。
+    正常な1手進行（または2手順序整合）であるかを検証する。
     missing_stones に登録された座標への復元は新規着手として認めない。
     """
     missing = missing_stones or {}
@@ -186,6 +249,25 @@ def evaluate_and_validate_move(
 
     if not effective_added and not removed_stones and restored_coords:
         return "RESTORED_ONLY", {"restored_coords": restored_coords}
+
+    if len(effective_added) == 2:
+        resolved_two = _try_resolve_two_moves(
+            prev_board,
+            effective_added,
+            removed_stones,
+            expected_color=expected_color,
+            board_size=board_size,
+            missing_stones=missing,
+        )
+        if resolved_two is not None:
+            return "TWO_MOVES", {
+                "moves": resolved_two,
+                "added_stones": effective_added,
+                "restored_coords": restored_coords,
+                "removed_stones": removed_stones,
+                "flag": "NORMAL",
+                "ambiguous": False,
+            }
 
     opp_color = 2 if expected_color == 1 else 1
     added_turn = [(r, c, col) for (r, c, col) in effective_added if col == expected_color]
@@ -237,7 +319,7 @@ class GameLoopManager(QObject):
     対局ループ中の手番（next_turn_color）と確定済み基準盤面を単一箇所で管理するクラス。
     原則:
       1. Resume時の確定石（anchor_board）は絶対保持し、論理盤面からむやみに消さない。
-      2. 次の手番の石が必ず1個だけ増え、その捕獲作用が盤面と整合すること。
+      2. 次の手番の石が必ず1個だけ増え、その捕獲作用が盤面と整合すること（2個時は順序検証）。
     """
     state_changed = Signal(str)
     warning_triggered = Signal(str)
@@ -259,6 +341,7 @@ class GameLoopManager(QObject):
         self.resume_anchor_board: Optional[List[List[int]]] = None
         self.missing_stones: Dict[Tuple[int, int], int] = {}
         self._next_turn_color: int = 1
+        self.awaiting_resume_first_move: bool = False
         self.black_captures: int = 0
         self.white_captures: int = 0
         self.move_history: List[Dict[str, Any]] = []
@@ -273,6 +356,10 @@ class GameLoopManager(QObject):
     def next_turn_color(self) -> int:
         """現在の次手番（1: 黒, 2: 白）を返す。"""
         return self._next_turn_color
+
+    def set_resume_first_move_pending(self, pending: bool):
+        """[手番管理SSOT] 中途再開の初手待ち状態を明示する。"""
+        self.awaiting_resume_first_move = bool(pending)
 
     def set_resume_anchor(self, anchor_board: List[List[int]]):
         """Resume時に確定済みSGFから復元した石を絶対保持アンカーとして設定する。"""
@@ -299,6 +386,7 @@ class GameLoopManager(QObject):
 
     def set_next_turn_color(self, turn_color: int, reason: str = "外部確定"):
         """手番を明示設定するための公式窓口。"""
+        self.awaiting_resume_first_move = False
         self._set_turn_internal(turn_color, reason=reason)
 
     def _clear_pending(self):
@@ -356,8 +444,7 @@ class GameLoopManager(QObject):
                 self.resume_anchor_board[cap_coord[0]][cap_coord[1]] = 0
 
         self.current_board_state = [row[:] for row in next_board]
-        explicit_next_turn = 2 if color == 1 else 1
-        self._set_turn_internal(explicit_next_turn, reason=f"着手確定 ({r},{c}) color={color}")
+        # [手番管理SSOT] 手番の反転は AppController が行い、GameLoopManager は通知された手番を保持するのみ
 
         move_num = len(self.move_history) + 1
         color_char = "B" if color == 1 else "W"
@@ -385,6 +472,7 @@ class GameLoopManager(QObject):
         self.resume_anchor_board = [row[:] for row in initial_board]
         self.missing_stones.clear()
         self._next_turn_color = next_turn_color if next_turn_color in (1, 2) else 1
+        self.awaiting_resume_first_move = False
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()
@@ -399,7 +487,7 @@ class GameLoopManager(QObject):
         self.is_processing = True
         self.current_state = "RUNNING"
         self.state_changed.emit(self.current_state)
-        turn_label = "黒番" if self._next_turn_color == 1 else "白番"
+        turn_label = "初手待ち" if self.awaiting_resume_first_move else ("黒番" if self._next_turn_color == 1 else "白番")
         print(f"[GameLoopManager] ★ Game Loop が正式に開始されました（初期次手番: {turn_label}）。")
 
     def stop_loop(self):
@@ -475,6 +563,24 @@ class GameLoopManager(QObject):
             if effective_matrix[mr][mc] == 0:
                 effective_matrix[mr][mc] = m_color
 
+        # [手番管理SSOT] 中途再開の初手待ち中は、相手番との不一致で誤発火しない
+        if self.awaiting_resume_first_move:
+            added_stones, removed_stones, changed_color_stones = compute_board_diff(
+                self.current_board_state, effective_matrix, self.board_size
+            )
+            if not added_stones and not removed_stones and not changed_color_stones:
+                return
+            if len(added_stones) == 1 and not removed_stones and not changed_color_stones:
+                r, c, color = added_stones[0]
+                is_valid, captured, next_board, _ = simulate_move_and_captures(
+                    self.current_board_state, r, c, color, self.board_size
+                )
+                if is_valid:
+                    self.awaiting_resume_first_move = False
+                    self._commit_single_move(r, c, color, captured, next_board)
+                    return
+            return
+
         turn_color = self._next_turn_color
         status, info = evaluate_and_validate_move(
             self.current_board_state,
@@ -495,6 +601,22 @@ class GameLoopManager(QObject):
                 expected_captured=info["captured"],
                 next_board=info["next_board"],
             )
+            return
+
+        if status == "TWO_MOVES":
+            moves = info["moves"]
+            print(f"[GameLoopManager] 🧩 2手同時増加を順序検証で確定します: {moves[0]['row']},{moves[0]['col']} -> {moves[1]['row']},{moves[1]['col']}")
+            for idx, mv in enumerate(moves):
+                self._commit_single_move(
+                    r=mv["row"],
+                    c=mv["col"],
+                    color=mv["color"],
+                    expected_captured=mv["captured"],
+                    next_board=mv["next_board"],
+                )
+                if idx == 0:
+                    next_turn = 2 if mv["color"] == 1 else 1
+                    self.set_next_turn_color(next_turn, reason="2手連続確定 1手目")
             return
 
         added_from_base, removed_from_base, _ = compute_board_diff(
@@ -537,6 +659,7 @@ class GameLoopManager(QObject):
         self.resume_anchor_board = None
         self.missing_stones.clear()
         self._next_turn_color = 1
+        self.awaiting_resume_first_move = False
         self.black_captures = 0
         self.white_captures = 0
         self.move_history.clear()

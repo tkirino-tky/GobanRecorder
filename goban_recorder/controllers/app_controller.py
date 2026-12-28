@@ -159,9 +159,10 @@ class AppController(QObject):
             self.game_tree = GameTree(GameSettings(), initial_board=board_matrix)
 
         self.game_loop_manager.game_tree = self.game_tree
-        # 中途再開時は最初の着手色から手番が確定するまで次手番を未確定扱い（1で初期化し初手確定時に同期）
         init_turn = 1 if is_resume else next_turn_color
         self.game_loop_manager.initialize_board(board_matrix, next_turn_color=init_turn)
+        # [手番管理SSOT] 中途再開時は最初の着手色が確定するまで手番不一致判定を保留する
+        self.game_loop_manager.set_resume_first_move_pending(is_resume)
 
         self._update_left_board_widget(board_matrix)
 
@@ -182,6 +183,8 @@ class AppController(QObject):
         if self.is_resumed_game and not self.first_move_turn_decided:
             self.first_move_turn_decided = True
             next_color = 2 if first_color == 1 else 1
+            # [手番管理SSOT] 初手待ちを解除してから次手番を同期する
+            self.game_loop_manager.set_resume_first_move_pending(False)
             self.game_loop_manager.set_next_turn_color(next_color, reason="中途再開 初手確定")
             turn_name = "黒番" if first_color == 1 else "白番"
             print(f"[AppController] ✔ 中途再開の最初の手番を {turn_name} として確定しました。")
@@ -215,6 +218,12 @@ class AppController(QObject):
             board_widget.update()
 
         next_color = "W" if color_char == "B" else "B"
+        next_turn_int = 2 if color_char == "B" else 1
+        # [手番管理SSOT] 1ループ確定の報告を受け、AppController が次手番を確定して GameLoopManager へ教える
+        self.first_move_turn_decided = True
+        self.game_loop_manager.set_next_turn_color(
+            next_turn_int, reason=f"AppController確定 ({row},{col}) {color_char}"
+        )
         b_caps = self.game_loop_manager.black_captures
         w_caps = self.game_loop_manager.white_captures
 
