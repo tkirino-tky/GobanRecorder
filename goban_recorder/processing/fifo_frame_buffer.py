@@ -55,16 +55,27 @@ class FifoFrameRingBuffer:
         """バッファを閉じ、保持中の全フレーム参照を解放する。"""
         with self._lock:
             self._closed = True
-            while self._buffer:
-                item = self._buffer.popleft()
-                item.clear()
+            self._drain_locked()
 
     def clear(self) -> None:
-        """バッファ内の全フレーム参照を解放して空にする。"""
+        """バッファ内の全フレーム参照を解放して空にする（統計カウンタは維持）。"""
         with self._lock:
-            while self._buffer:
-                item = self._buffer.popleft()
-                item.clear()
+            self._drain_locked()
+
+    def reset(self, reset_seq: bool = False) -> None:
+        """新規対局・再起動向けにバッファと押し出しカウンタを初期化する。"""
+        with self._lock:
+            self._drain_locked()
+            self._dropped_count = 0
+            self._closed = False
+            if reset_seq:
+                self._next_seq = 1
+
+    def _drain_locked(self) -> None:
+        """_lock 保持中に保持フレームをすべて取り出して参照を解放する。"""
+        while self._buffer:
+            item = self._buffer.popleft()
+            item.clear()
 
     def size(self) -> int:
         """現在のバッファ内フレーム数（リングバッファの数）を返す。"""
@@ -75,6 +86,11 @@ class FifoFrameRingBuffer:
         """上限超過で押し出された累計フレーム数を返す。"""
         with self._lock:
             return self._dropped_count
+
+    def is_closed(self) -> bool:
+        """バッファが閉じられているかを返す。"""
+        with self._lock:
+            return self._closed
 
     def push(
         self,
@@ -95,7 +111,7 @@ class FifoFrameRingBuffer:
             if self._closed:
                 return None
 
-            if seq_hint is not None and seq_hint >= self._next_seq:
+            if seq_hint is not None and seq_hint > 0 and seq_hint >= self._next_seq:
                 seq_val = int(seq_hint)
                 self._next_seq = seq_val + 1
             else:

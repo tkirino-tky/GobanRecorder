@@ -6,7 +6,7 @@ r"""
       プレビュー画像のCenter Crop対応・初期設定から本スタートへの明確な状態遷移・
       第一手確定起点の経過時計・自動連番SGF保存＆静かな中途再開切替・
       STOP押下時の確認ダイアログ・終了理由登録およびSGF保存後終了・START/STOP逆送対応・
-      非同期ポーリング＆FIFOリングバッファ推論・ワーカースレッドからの右下プレビュー安全更新・
+      START連動の独立GameLoopスレッド＆FIFOリングバッファ推論・ワーカースレッドからの右下プレビュー安全更新・
       処理時間計測ログ対応版・QSettings設定メニュー＆セッション別圧縮JPG・差分JSON保存対応版・
       スナップショットJPG保存の非同期化＆Ready受信連動WAIT/STARTボタン遷移対応版・
       IP表示復帰＆右ペイン幅いっぱいPreview＆タブ時対局方式1行化対応版）
@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 import socket
 import threading
+import traceback
 import time
 import urllib.request
 import cv2
@@ -125,15 +126,14 @@ class MainWindow(QMainWindow):
         self._accepted_session_dir: Path | None = None
         self._accepted_saved_count: int = 0
 
-        # 非同期ポーリング＆FIFOリングバッファ推論ワーカー制御
+        # 脇役（受信・書込）と主役（Game Loop スレッド）の独立制御
         self._worker_lock = threading.Lock()
         self._poll_in_flight = False
         self._infer_loop_running = False
         self._frame_ring_buffer = FifoFrameRingBuffer()
-        self._frame_available_event = threading.Event()
         self._poll_counter: int = 0
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="GobanPollIO")
-        self._infer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GobanInfer")
+        self._game_loop_thread: threading.Thread | None = None
         self._inference_ready.connect(self._apply_inference_result_on_ui)
         self._preview_ready.connect(self._update_preview_pixmap)
 
@@ -154,7 +154,7 @@ class MainWindow(QMainWindow):
 
         self.server_manager.start_server()
 
-        # GobanViewer から定期的に最新フレームを取りに行く非同期ポーリングタイマー (300ms間隔)
+        # 二重入力を防ぐため、能動ポーリングタイマーは停止状態で保持（受信ストリーム一本化）
         self.snapshot_timer = QTimer(self)
         self.snapshot_timer.setInterval(300)
         self.snapshot_timer.timeout.connect(self._fetch_snapshot_from_phone)
@@ -165,11 +165,7 @@ class MainWindow(QMainWindow):
     def _set_mode_status_text(self, mode_text: str):
         self._mode_text_value = mode_text
         if hasattr(self, "label_mode_status"):
-            if self._is_flat_right_pane:
-                self.label_mode_status.setText(f"対局方式: {mode_text}")
-            else:
-                # タブ表示時は「対局方式」の重複プレフィックスを削って1行に収める
-                self.label_mode_status.setText(mode_text)
+            self.label_mode_status.setText(mode_text)
 
     def _apply_right_pane_layout(self, force_flat: bool | None = None):
         if not hasattr(self, "right_tabs"):
@@ -409,7 +405,7 @@ class MainWindow(QMainWindow):
         self._io_executor.submit(_write_job, bytes(png_bytes), out_path, quality)
 
     # --------------------------------------------------------------------------
-    # 状態アクセスの独立ヘルパー群（FIFOリングバッファと排他制御）
+    # 状態アクセスの独立ヘルパー群（FIFOリングバッファと主役GameLoopスレッド）
     # --------------------------------------------------------------------------
     def _reset_frame_and_worker_state_locked(self):
         """_worker_lock 保持中にフレーム追跡と FIFO リングバッファを初期化する。"""
@@ -430,15 +426,19 @@ class MainWindow(QMainWindow):
         """FIFO リングバッファ内の未処理フレームを安全に破棄する。"""
         self._frame_ring_buffer.clear()
 
-    def _ensure_infer_worker_started(self):
-        """FIFO リングバッファを先着順で消費する推論ループを開始する（多重起動防止）。"""
+    def _start_game_loop_thread(self):
+        """主役である Game Loop スレッドを起動する（受信スレッドとは独立）。"""
         with self._worker_lock:
-            if self._closing:
+            if self._closing or self._infer_loop_running:
                 return
-            if not self._infer_loop_running:
-                self._infer_loop_running = True
-                self._infer_executor.submit(self._run_inference_worker)
-        self._frame_available_event.set()
+            self._infer_loop_running = True
+            self._game_loop_thread = threading.Thread(
+                target=self._run_game_loop_worker,
+                name="GobanGameLoop",
+                daemon=True,
+            )
+            self._game_loop_thread.start()
+        print("[GameLoop] ▶ 主役スレッドを起動しました。")
 
     def _register_new_png_locked(self, png_data: bytes, seq_hint: int | None) -> tuple[bool, int]:
         """_worker_lock 保持中に新着 PNG の更新可否とシーケンス番号を決定する。"""
@@ -1126,7 +1126,7 @@ class MainWindow(QMainWindow):
                 border: 2px solid #3d6b57;
                 border-radius: 6px;
                 margin-top: 8px;
-                font-weight: bold;
+                font-weight: normal;
                 background-color: #233e33;
                 padding-top: 8px;
             }
@@ -1134,7 +1134,9 @@ class MainWindow(QMainWindow):
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
                 padding: 0 5px;
-                color: #d1f7e2;
+                font-size: 12px;
+                font-weight: normal;
+                color: #b7cbc2;
             }
             QTabWidget::pane {
                 border: 2px solid #3d6b57;
@@ -1230,7 +1232,7 @@ class MainWindow(QMainWindow):
         mode_layout = QVBoxLayout(self.mode_group_box)
         mode_layout.setContentsMargins(6, 4, 6, 4)
         self.label_mode_status = QLabel("自動判別待機中...")
-        self.label_mode_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #a3ffce; padding: 2px;")
+        self.label_mode_status.setStyleSheet("font-size: 14px; font-weight: bold; color: #d1f7e2; padding: 2px;")
         self.label_mode_status.setWordWrap(True)
         mode_layout.addWidget(self.label_mode_status)
 
@@ -1238,29 +1240,29 @@ class MainWindow(QMainWindow):
         settings_form = QFormLayout(self.settings_group_box)
         settings_form.setContentsMargins(8, 6, 8, 6)
         settings_form.setVerticalSpacing(5)
-        self.input_black_name = QLineEdit("黒番")
         self.input_white_name = QLineEdit("白番")
+        self.input_black_name = QLineEdit("黒番")
         self.komi_spinbox = QDoubleSpinBox()
         self.komi_spinbox.setRange(-10.0, 20.0)
         self.komi_spinbox.setSingleStep(0.5)
         self.komi_spinbox.setValue(6.5)
         self.komi_spinbox.setDecimals(1)
         self.komi_spinbox.setMinimumWidth(100)
-        settings_form.addRow("黒番プレイヤー:", self.input_black_name)
-        settings_form.addRow("白番プレイヤー:", self.input_white_name)
-        settings_form.addRow("コミ:", self.komi_spinbox)
+        settings_form.addRow("白番", self.input_white_name)
+        settings_form.addRow("黒番", self.input_black_name)
+        settings_form.addRow("コミ", self.komi_spinbox)
 
         self.status_group_box = QGroupBox("対局ステータス")
         status_layout = QVBoxLayout(self.status_group_box)
         status_layout.setContentsMargins(8, 6, 8, 6)
         status_layout.setSpacing(4)
         self.label_turn_info = QLabel("手数: 0手目  |  次手番: -")
-        self.label_turn_info.setStyleSheet("font-size: 14px; font-weight: bold; color: #ffd54f; padding: 2px;")
+        self.label_turn_info.setStyleSheet("font-size: 16px; font-weight: bold; color: #ffd54f; padding: 2px;")
         self.label_turn_info.setWordWrap(True)
         self.label_captures = QLabel("アゲ石: 黒: 0個 | 白: 0個")
-        self.label_captures.setStyleSheet("font-size: 13px; padding: 2px;")
+        self.label_captures.setStyleSheet("font-size: 15px; font-weight: bold; color: #ffffff; padding: 2px;")
         self.label_elapsed_time = QLabel("経過時間: 00:00:00")
-        self.label_elapsed_time.setStyleSheet("font-size: 13px; padding: 2px;")
+        self.label_elapsed_time.setStyleSheet("font-size: 15px; font-weight: bold; color: #e0f7ea; padding: 2px;")
         status_layout.addWidget(self.label_turn_info)
         status_layout.addWidget(self.label_captures)
         status_layout.addWidget(self.label_elapsed_time)
@@ -1387,7 +1389,6 @@ class MainWindow(QMainWindow):
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
         self._clear_pending_infer_job()
-        self._frame_available_event.set()
 
         self.komi_spinbox.setEnabled(True)
         self.input_black_name.setEnabled(True)
@@ -1425,7 +1426,8 @@ class MainWindow(QMainWindow):
             if self.controller and hasattr(self.controller, "start_game_session"):
                 self.controller.start_game_session(cfg["session_root_dir"])
 
-            self._ensure_infer_worker_started()
+            # 同時起動：主役 GameLoop スレッドと、脇役（GobanViewer への START 送信）
+            self._start_game_loop_thread()
             self.komi_spinbox.setEnabled(False)
             self.input_black_name.setEnabled(False)
             self.input_white_name.setEnabled(False)
@@ -1452,12 +1454,10 @@ class MainWindow(QMainWindow):
                 white_player=self.input_white_name.text(),
                 komi=self.komi_spinbox.value(),
             )
-
             self.game_tree = GameTree(game_settings)
 
-            self.snapshot_timer.start()
             self._send_command_to_viewer("START")
-            print("[UI] ✔ スタートしました。初期盤面の自動設定フェーズを開始します。")
+            print("[UI] ✔ スタートしました。GameLoop と受信ストリームを同時開始します。")
 
         else:
             was_snapshot_active = self.snapshot_timer.isActive()
@@ -1519,57 +1519,8 @@ class MainWindow(QMainWindow):
         return fallback_seq
 
     def _fetch_snapshot_from_phone(self):
-        """非同期ポーリング開始口（UIスレッドをブロックせずバックグラウンドで取得する）。"""
-        if self._closing or not self._is_ready:
-            return
-        with self._worker_lock:
-            if self._poll_in_flight:
-                return
-            self._poll_in_flight = True
-            self._poll_counter += 1
-            fetch_preview = (self._poll_counter % 3 == 1)
-            fallback_seq = self._latest_png_seq + 1
-
-        target_urls = self._build_snapshot_urls()
-        self._io_executor.submit(self._poll_snapshot_worker, target_urls, fetch_preview, fallback_seq)
-
-    def _poll_snapshot_worker(self, target_urls: list[str], fetch_preview: bool, fallback_seq: int):
-        """バックグラウンドでスナップショット（と任意でプレビュー）を取得し FIFO へ流す。"""
-        try:
-            if self._closing or not self._is_ready:
-                return
-            for url in target_urls:
-                try:
-                    png_data, headers = self._http_get_bytes(url, timeout=0.6)
-                    if not png_data:
-                        continue
-
-                    seq_val = self._extract_seq_from_headers(headers, fallback_seq)
-                    jpeg_data = None
-                    if fetch_preview:
-                        try:
-                            preview_url = url.replace("/snapshot", "/preview")
-                            jpeg_data, _ = self._http_get_bytes(preview_url, timeout=0.8)
-                        except Exception:
-                            pass
-
-                    with self._worker_lock:
-                        is_same_frame = (png_data == self._latest_png_bytes and seq_val == self._latest_png_seq)
-                        if jpeg_data:
-                            self._latest_jpeg_bytes = jpeg_data
-
-                    if is_same_frame:
-                        if jpeg_data:
-                            self._preview_ready.emit(jpeg_data)
-                        break
-
-                    self._on_images_received(jpeg_data, png_data, seq_hint=seq_val)
-                    break
-                except Exception:
-                    continue
-        finally:
-            with self._worker_lock:
-                self._poll_in_flight = False
+        """受信ストリーム一本化のため、能動ポーリングは実行しない。"""
+        return
 
     def _on_board_clicked(self, col: int, row: int):
         if self.view_stack.currentIndex() != 1:
@@ -1656,13 +1607,11 @@ class MainWindow(QMainWindow):
 
     @Slot(bytes, bytes)
     def _on_images_received(self, jpeg_data, png_data, seq_hint: int | None = None):
-        """GobanViewer から届いた画像を受動的に FIFO リングバッファ末尾へ追加する。"""
+        """脇役：GobanViewer から届いた画像を FIFO に積むだけ（GameLoop は起動しない）。"""
         if self._closing:
             return
 
-        pushed_seq: int | None = None
         jpeg_for_preview = jpeg_data
-
         with self._worker_lock:
             if jpeg_data:
                 self._latest_jpeg_bytes = jpeg_data
@@ -1672,7 +1621,7 @@ class MainWindow(QMainWindow):
             if png_data:
                 is_new_png, seq_val = self._register_new_png_locked(png_data, seq_hint)
                 if self._is_ready and (is_new_png or seq_val > self._last_processed_png_seq):
-                    pushed_seq = self._frame_ring_buffer.push(
+                    self._frame_ring_buffer.push(
                         png_data=png_data,
                         jpeg_data=jpeg_for_preview,
                         seq_hint=seq_val,
@@ -1683,9 +1632,6 @@ class MainWindow(QMainWindow):
                 self._update_preview_pixmap(jpeg_data)
             else:
                 self._preview_ready.emit(jpeg_data)
-
-        if pushed_seq is not None:
-            self._ensure_infer_worker_started()
 
     def _decode_and_predict_matrix(self, png_data: bytes) -> tuple[np.ndarray | None, list[list[int]] | None, float, float]:
         """PNG バイト列をデコードして 19x19 盤面行列へ変換する純粋な解析処理（decode_ms, infer_ms も返す）。"""
@@ -1736,25 +1682,20 @@ class MainWindow(QMainWindow):
                     white_count += 1
         return black_count, white_count
 
-    def _run_inference_worker(self):
+    def _run_game_loop_worker(self):
         """
-        FIFO リングバッファの先頭から順次フレームを取り出して 361交点 CNN 推論を行い、
-        処理完了後にフレーム参照を解放する。バッファが空なら到着を待つ。
+        主役：START 後に回り続ける独立ループ。
+        FIFO からフレームを取り出して推論し、UI へ通知する。空なら少し待つだけ。
         """
         try:
-            while True:
-                if self._closing:
-                    return
-
+            while not self._closing:
                 if not self._is_ready:
-                    self._frame_available_event.wait(timeout=0.1)
-                    self._frame_available_event.clear()
+                    time.sleep(0.05)
                     continue
 
                 with self._frame_ring_buffer.acquire_head() as frame:
                     if frame is None:
-                        self._frame_available_event.wait(timeout=0.1)
-                        self._frame_available_event.clear()
+                        time.sleep(0.02)
                         continue
 
                     if not self._is_ready or self._closing:
@@ -1764,6 +1705,8 @@ class MainWindow(QMainWindow):
                     png_data = frame.png_data
                     jpeg_data = frame.jpeg_data
 
+                    rectified_board = None
+                    current_matrix = None
                     try:
                         t_cycle_start = time.perf_counter()
                         rectified_board, current_matrix, decode_ms, infer_ms = self._decode_and_predict_matrix(png_data)
@@ -1792,12 +1735,13 @@ class MainWindow(QMainWindow):
                         self._inference_ready.emit(current_seq, current_matrix, black_stone_count, white_stone_count)
 
                     except Exception as e:
-                        print(f"[Bridge] ⚠️ 推論ワーカー例外: {e}")
+                        print(f"[GameLoop] ⚠️ ループ例外: {e}")
                     finally:
                         del rectified_board, current_matrix
         finally:
             with self._worker_lock:
                 self._infer_loop_running = False
+            print("[GameLoop] ■ 主役スレッドを終了しました。")
 
     @Slot(int, object, int, int)
     def _apply_inference_result_on_ui(
@@ -1922,14 +1866,15 @@ class MainWindow(QMainWindow):
             print(f"[Bridge] ⚠️ 例外発生: {e}")
 
     def closeEvent(self, event):
+        print("[TRACE] MainWindow.closeEvent called")
+        traceback.print_stack(limit=8)
         self._closing = True
         self.snapshot_timer.stop()
         self.stop_elapsed_clock()
         self._frame_ring_buffer.close()
-        self._frame_available_event.set()
+        if self._game_loop_thread and self._game_loop_thread.is_alive():
+            self._game_loop_thread.join(timeout=1.0)
         if hasattr(self, 'controller') and self.controller:
             self.controller.cleanup()
         self._io_executor.shutdown(wait=False)
-        self._infer_executor.shutdown(wait=False)
         event.accept()
-        

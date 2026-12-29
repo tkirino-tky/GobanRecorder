@@ -159,7 +159,7 @@ class AppController(QObject):
             self.game_tree = GameTree(GameSettings(), initial_board=board_matrix)
 
         self.game_loop_manager.game_tree = self.game_tree
-        init_turn = 1 if is_resume else next_turn_color
+        init_turn = next_turn_color if next_turn_color in (1, 2) else 1
         self.game_loop_manager.initialize_board(board_matrix, next_turn_color=init_turn)
         # [手番管理SSOT] 中途再開時は最初の着手色が確定するまで手番不一致判定を保留する
         self.game_loop_manager.set_resume_first_move_pending(is_resume)
@@ -330,6 +330,8 @@ class AppController(QObject):
         self.session_dir = None
         self.invalid_save_count = 0
         self.invalid_session_dir = None
+        self.latest_frame = None
+        self.frame_count = 0
         self._reset_resume_state(is_resumed=False, initial_board=None)
         if self.game_loop_manager:
             self.game_loop_manager.stop_loop()

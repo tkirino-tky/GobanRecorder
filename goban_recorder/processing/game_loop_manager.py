@@ -270,12 +270,12 @@ def evaluate_and_validate_move(
             }
 
     opp_color = 2 if expected_color == 1 else 1
-    added_turn = [(r, c, col) for (r, c, col) in effective_added if col == expected_color]
     added_opp = [(r, c, col) for (r, c, col) in effective_added if col == opp_color]
 
     if len(added_opp) > 0:
         return "INVALID", {"reason": f"手番外（相手番）の石増加を検知しました: {added_opp}"}
 
+    added_turn = [(r, c, col) for (r, c, col) in effective_added if col == expected_color]
     if len(added_turn) != 1:
         return "INVALID", {
             "reason": f"手番石の増加数が1ではありません（検出: {len(added_turn)}個）"
@@ -444,7 +444,6 @@ class GameLoopManager(QObject):
                 self.resume_anchor_board[cap_coord[0]][cap_coord[1]] = 0
 
         self.current_board_state = [row[:] for row in next_board]
-        # [手番管理SSOT] 手番の反転は AppController が行い、GameLoopManager は通知された手番を保持するのみ
 
         move_num = len(self.move_history) + 1
         color_char = "B" if color == 1 else "W"
@@ -491,6 +490,8 @@ class GameLoopManager(QObject):
         print(f"[GameLoopManager] ★ Game Loop が正式に開始されました（初期次手番: {turn_label}）。")
 
     def stop_loop(self):
+        print("[TRACE] GameLoopManager.stop_loop called")
+        traceback.print_stack(limit=8)
         self.is_running = False
         self.is_processing = False
         self.current_state = "STOPPED"
@@ -548,7 +549,7 @@ class GameLoopManager(QObject):
         if restored_now:
             print(f"[GameLoopManager] ♻️ 欠損石の復旧を検知（新規着手扱いにしません）: {restored_now}")
 
-        # 2. Resumeアンカー（確定石）が観測で消えていても、論理照合上は残す
+        # 2. Resumeアンカー（確定石）の補完は論理照合用のみとし、missing_stones を自己増殖させない
         effective_matrix = [row[:] for row in clean_matrix]
         if self.resume_anchor_board is not None:
             for r in range(self.board_size):
@@ -556,14 +557,12 @@ class GameLoopManager(QObject):
                     anchor_val = self.resume_anchor_board[r][c]
                     if anchor_val != 0 and effective_matrix[r][c] == 0:
                         effective_matrix[r][c] = anchor_val
-                        if self.current_board_state[r][c] == anchor_val:
-                            self.missing_stones[(r, c)] = anchor_val
 
         for (mr, mc), m_color in self.missing_stones.items():
             if effective_matrix[mr][mc] == 0:
                 effective_matrix[mr][mc] = m_color
 
-        # [手番管理SSOT] 中途再開の初手待ち中は、相手番との不一致で誤発火しない
+        # 中途再開の初手待ち中は、最初に着手された1石から手番を確定して進行する
         if self.awaiting_resume_first_move:
             added_stones, removed_stones, changed_color_stones = compute_board_diff(
                 self.current_board_state, effective_matrix, self.board_size
@@ -577,7 +576,10 @@ class GameLoopManager(QObject):
                 )
                 if is_valid:
                     self.awaiting_resume_first_move = False
+                    self._set_turn_internal(color, reason="中途再開 初手色確定")
                     self._commit_single_move(r, c, color, captured, next_board)
+                    next_turn = 2 if color == 1 else 1
+                    self._set_turn_internal(next_turn, reason="中途再開 初手確定後")
                     return
             return
 
@@ -605,7 +607,10 @@ class GameLoopManager(QObject):
 
         if status == "TWO_MOVES":
             moves = info["moves"]
-            print(f"[GameLoopManager] 🧩 2手同時増加を順序検証で確定します: {moves[0]['row']},{moves[0]['col']} -> {moves[1]['row']},{moves[1]['col']}")
+            print(
+                f"[GameLoopManager] 🧩 2手同時増加を順序検証で確定します: "
+                f"{moves[0]['row']},{moves[0]['col']} -> {moves[1]['row']},{moves[1]['col']}"
+            )
             for idx, mv in enumerate(moves):
                 self._commit_single_move(
                     r=mv["row"],
@@ -616,7 +621,7 @@ class GameLoopManager(QObject):
                 )
                 if idx == 0:
                     next_turn = 2 if mv["color"] == 1 else 1
-                    self.set_next_turn_color(next_turn, reason="2手連続確定 1手目")
+                    self._set_turn_internal(next_turn, reason="2手連続確定 1手目")
             return
 
         added_from_base, removed_from_base, _ = compute_board_diff(
@@ -669,4 +674,3 @@ class GameLoopManager(QObject):
         self._edge_hold_sig = None
         self.state_changed.emit(self.current_state)
         self.turn_updated.emit(self._next_turn_color)
-        
