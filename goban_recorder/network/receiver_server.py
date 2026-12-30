@@ -39,6 +39,7 @@ class HttpReceiveHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         # 1. Android側からの Ready 信号を受け付けるエンドポイント
+        print(f"[DO_POST_ENTER] path={self.path} len={self.headers.get('Content-Length')}", flush=True)
         print(f"[POST] path={self.path} len={self.headers.get('Content-Length')}")        
         if self.path == "/ready":
             try:

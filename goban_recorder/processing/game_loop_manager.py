@@ -13,6 +13,7 @@ import traceback
 from collections import deque
 from typing import List, Tuple, Dict, Any, Optional, Set
 from PySide6.QtCore import QObject, Signal
+from goban_recorder.processing.fifo_frame_buffer import BufferedFrame, FifoFrameRingBuffer
 
 logger = logging.getLogger(__name__)
 

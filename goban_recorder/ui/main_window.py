@@ -1007,7 +1007,7 @@ class MainWindow(QMainWindow):
     def send_command_to_viewer(self, command: str):
         target_ip = self.viewer_ip or (getattr(self.controller, "viewer_ip", None) if self.controller else None)
         if not target_ip:
-            print(f"[Cmd] ⚠️ viewer_ip 未取得のため {command} をスキップしました。")
+            print(f"[Cmd] ⚠️ viewer_ip 未取得のため {command} をスキップしました。", flush=True)
             return
         url = f"http://{target_ip}:8080/command"
 
@@ -1020,15 +1020,13 @@ class MainWindow(QMainWindow):
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
-                    _ = resp.read()
-                print(f"[Cmd] -> {url} ({command})")
+                    status = resp.status
+                    body = resp.read()
+                print(f"[Cmd] -> {url} ({command}) status={status} body={body[:200]!r}", flush=True)
             except Exception as e:
-                print(f"[Cmd] ⚠️ {command} 送信失敗 ({url}): {e}")
+                print(f"[Cmd] ⚠️ {command} 送信失敗 ({url}): {e}", flush=True)
 
-        try:
-            self._io_executor.submit(_post)
-        except RuntimeError:
-            print(f"[Cmd] ⚠️ executor 停止済みのため {command} をスキップしました。")
+        threading.Thread(target=_post, daemon=True).start()
 
     def _send_command_to_viewer(self, command: str):
         self.send_command_to_viewer(command)

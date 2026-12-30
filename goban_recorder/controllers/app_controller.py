@@ -22,7 +22,9 @@ from goban_recorder.processing.game_loop_manager import GameLoopManager
 from goban_recorder.processing.initial_state_analyzer import InitialStateAnalyzer
 from goban_recorder.ui.game_model import GameTree, GameSettings, StartMode
 from goban_recorder.export.sgf_writer import SgfWriter
-
+from goban_recorder.processing.game_loop_manager import GameLoopManager
+from goban_recorder.processing.fifo_frame_buffer import BufferedFrame
+from goban_recorder.processing.initial_state_analyzer import InitialStateAnalyzer
 
 class AppController(QObject):
     """GobanRecorderのメインコントローラー（制御の中心）"""
@@ -219,7 +221,7 @@ class AppController(QObject):
             self._loop_thread.start()
 
     def _pop_fifo_frame(self):
-        """FIFOから1件取り出し、同時に先頭を消費・破棄する。"""
+        """FIFOから1件取り出し、with ブロック内でバイト列をコピーして返す。"""
         buf = self.frame_buffer
         if buf is None:
             return None
@@ -227,7 +229,18 @@ class AppController(QObject):
             return buf.pop(timeout=0.05) if "timeout" in buf.pop.__code__.co_varnames else buf.pop()
         if hasattr(buf, "acquire_head"):
             with buf.acquire_head() as frame:
-                return frame
+                if frame is None:
+                    return None
+                png_bytes = bytes(frame.png_data) if frame.png_data else b""
+                if not png_bytes:
+                    return None
+                jpeg_bytes = bytes(frame.jpeg_data) if frame.jpeg_data else None
+                return BufferedFrame(
+                    seq=frame.seq,
+                    png_data=png_bytes,
+                    jpeg_data=jpeg_bytes,
+                    received_at=frame.received_at,
+                )
         return None
 
     def _decode_png_to_matrix(self, png_bytes: bytes):
